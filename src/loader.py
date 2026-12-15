@@ -111,6 +111,17 @@ def _validate_csv_structure(content: bytes) -> str:
     return text
 
 
+def _use_original_header(frame: pd.DataFrame) -> pd.DataFrame:
+    """Keep duplicate names visible to validation instead of adding .1 suffixes."""
+    headers = [
+        f"Unnamed: {i}" if name == "" else name
+        for i, name in enumerate(frame.iloc[0])
+    ]
+    data = frame.iloc[1:].reset_index(drop=True)
+    data.columns = headers
+    return data
+
+
 def load_csv(source: FileSource) -> pd.DataFrame:
     """Load a CSV while preserving raw text for the validator."""
 
@@ -118,11 +129,13 @@ def load_csv(source: FileSource) -> pd.DataFrame:
     _ensure_non_empty(content)
     text = _validate_csv_structure(content)
     try:
-        return pd.read_csv(
+        frame = pd.read_csv(
             StringIO(text),
+            header=None,
             dtype=str,
             keep_default_na=False,
         )
+        return _use_original_header(frame)
     except Exception as exc:
         raise DataLoadError(
             "FILE_READ_ERROR", f"CSV 文件无法解析：{exc}"
@@ -140,11 +153,12 @@ def load_excel(source: FileSource) -> pd.DataFrame:
                 dataframe = pd.read_excel(
                     workbook,
                     sheet_name=sheet_name,
+                    header=None,
                     dtype=object,
                     keep_default_na=False,
                 )
-                if not dataframe.empty:
-                    return dataframe
+                if len(dataframe) > 1:
+                    return _use_original_header(dataframe)
     except DataLoadError:
         raise
     except Exception as exc:

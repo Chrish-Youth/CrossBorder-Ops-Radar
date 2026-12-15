@@ -112,21 +112,20 @@ def _ensure_input_columns(dataframe: pd.DataFrame) -> None:
         )
 
 
-def _count_value(dataframe: pd.DataFrame, position: int, column: str) -> int:
-    value = dataframe[column].iloc[position]
+def _count_value(row: dict[str, Any], column: str) -> int:
+    value = row[column]
     if pd.api.types.is_bool(value):
         raise TypeError(f"字段 {column} 不是 Metrics Count 值。")
     return index(value)
 
 
 def _number_value(
-    dataframe: pd.DataFrame,
-    position: int,
+    row: dict[str, Any],
     column: str,
     *,
     allow_nan: bool,
 ) -> float | None:
-    value = dataframe[column].iloc[position]
+    value = row[column]
     if pd.api.types.is_bool(value) or isinstance(value, (str, bytes, bytearray)):
         raise TypeError(f"字段 {column} 不是 Metrics 数值。")
 
@@ -142,30 +141,20 @@ def _number_value(
     return parsed
 
 
-def _read_values(dataframe: pd.DataFrame, position: int) -> _DiagnosticValues:
-    ad_spend = _number_value(
-        dataframe,
-        position,
-        "ad_spend",
-        allow_nan=False,
-    )
+def _read_values(row: dict[str, Any]) -> _DiagnosticValues:
+    ad_spend = _number_value(row, "ad_spend", allow_nan=False)
     assert ad_spend is not None
     return _DiagnosticValues(
-        impressions=_count_value(dataframe, position, "impressions"),
-        clicks=_count_value(dataframe, position, "clicks"),
-        orders=_count_value(dataframe, position, "orders"),
-        units_sold=_count_value(dataframe, position, "units_sold"),
+        impressions=_count_value(row, "impressions"),
+        clicks=_count_value(row, "clicks"),
+        orders=_count_value(row, "orders"),
+        units_sold=_count_value(row, "units_sold"),
         ad_spend=ad_spend,
-        inventory=_count_value(dataframe, position, "inventory"),
-        ctr=_number_value(dataframe, position, "ctr", allow_nan=True),
-        cvr=_number_value(dataframe, position, "cvr", allow_nan=True),
-        roas=_number_value(dataframe, position, "roas", allow_nan=True),
-        refund_rate=_number_value(
-            dataframe,
-            position,
-            "refund_rate",
-            allow_nan=True,
-        ),
+        inventory=_count_value(row, "inventory"),
+        ctr=_number_value(row, "ctr", allow_nan=True),
+        cvr=_number_value(row, "cvr", allow_nan=True),
+        roas=_number_value(row, "roas", allow_nan=True),
+        refund_rate=_number_value(row, "refund_rate", allow_nan=True),
     )
 
 
@@ -426,12 +415,11 @@ def _diagnose_metrics(dataframe: pd.DataFrame) -> pd.DataFrame:
         return _empty_result(dataframe, dimensions)
 
     issues: list[DiagnosticIssue] = []
-    for position in range(len(dataframe)):
-        context = {
-            dimension: dataframe[dimension].iloc[position]
-            for dimension in dimensions
-        }
-        values = _read_values(dataframe, position)
+    columns = [*dimensions, *DIAGNOSTIC_INPUT_COLUMNS]
+    for items in dataframe[columns].itertuples(index=False, name=None):
+        row = dict(zip(columns, items))
+        context = {dimension: row[dimension] for dimension in dimensions}
+        values = _read_values(row)
         for code in DIAGNOSTIC_RULE_ORDER:
             issue = _RULES_BY_CODE[code](context, values)
             if issue is not None:

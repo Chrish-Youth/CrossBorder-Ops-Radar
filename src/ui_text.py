@@ -30,13 +30,15 @@ TEXT = {
     "diagnostics_help": "诊断使用演示默认阈值，不代表行业标准；诊断信号是数据观察，不能直接作为原因结论。",
     "no_diagnostics": "当前数据未触发演示默认阈值下的诊断信号。",
     "excel": "Excel 报表",
-    "no_excel": "本次分析暂无可下载的 Excel 报表。",
+    "prepare_excel": "生成 Excel 报表",
+    "preparing_excel": "正在生成 Excel 报表…",
     "download_excel": "下载 Excel 报表",
     "ai": "AI 洞察",
     "generate": "生成 AI 洞察",
     "regenerate": "重新生成 AI 洞察",
     "generating": "正在生成 AI 洞察…",
-    "ai_help": "点击生成会将本次分析的分组指标和诊断信号发送给 DeepSeek，可能产生 API 费用。",
+    "ai_help": "点击生成会将经营汇总、分组指标和诊断信号发送给 DeepSeek，可能产生 API 费用。",
+    "ai_coverage": "经营汇总包含全部有效行。AI 明细覆盖 {metric_group_count:,}/{total_metric_group_count:,} 个分组和 {diagnostic_signal_count:,}/{total_diagnostic_signal_count:,} 条诊断信号，优先选取有异常、广告花费高的分组。完整明细见报表。",
     "ai_limits": "AI 根据已有指标和诊断信号提供解读。诊断信号属于观察，可能原因属于假设，核查建议用于进一步调查，不代表已证实的原因或必然有效的措施。",
     "summary": "运营摘要",
     "priority": "重点洞察",
@@ -115,6 +117,8 @@ TABLE_CODE_LABELS = {"validation": "校验代码", "diagnostics": "诊断代码"
 LEVEL_LABELS = {"Fatal": "致命错误", "Error": "错误", "Warning": "警告"}
 CONFIDENCE_LABELS = {"low": "低", "medium": "中", "high": "高"}
 VALIDATION_MESSAGES = {
+    "DUPLICATE_COLUMN": "表头重复，请检查同名列、大小写及首尾空格",
+    "NORMALIZED_COLUMN": "已自动修正表头的大小写或首尾空格",
     "MISSING_REQUIRED_COLUMN": "缺少必填列：{field}",
     "MISSING_REQUIRED_VALUE": "必填字段为空",
     "INVALID_DATE_FORMAT": "日期必须使用 YYYY-MM-DD 格式",

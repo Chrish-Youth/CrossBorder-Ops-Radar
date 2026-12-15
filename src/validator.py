@@ -233,6 +233,46 @@ def _exact_duplicate_positions(dataframe: pd.DataFrame) -> set[int]:
     return duplicate_positions
 
 
+def _validate_headers(dataframe: pd.DataFrame, report: ValidationReport) -> pd.DataFrame:
+    """Check all collisions, but rename only recognized business fields."""
+    normalized = pd.Index([
+        name.strip().lower() if isinstance(name, str) else name
+        for name in dataframe.columns
+    ])
+    duplicates = normalized[normalized.duplicated()].unique()
+    for name in duplicates:
+        report.fatal_errors.append(ValidationIssue(
+            level="Fatal",
+            code="DUPLICATE_COLUMN",
+            row=1,
+            field=str(name),
+            message=f"表头重复：{name}。请检查同名列、大小写及首尾空格。",
+        ))
+    for name in REQUIRED_COLUMNS:
+        if name not in normalized:
+            report.fatal_errors.append(ValidationIssue(
+                level="Fatal",
+                code="MISSING_REQUIRED_COLUMN",
+                row=None,
+                field=name,
+                message=f"缺少必填字段：{name}。",
+            ))
+    renames = {}
+    for original, name in zip(dataframe.columns, normalized):
+        if not isinstance(original, str) or original == name:
+            continue
+        if name in REQUIRED_COLUMNS and name not in duplicates:
+            renames[original] = name
+            report.warnings.append(ValidationIssue(
+                level="Warning",
+                code="NORMALIZED_COLUMN",
+                row=1,
+                field=name,
+                message=f"已将表头 {original!r} 规范为 {name}。",
+            ))
+    return dataframe.rename(columns=renames) if renames else dataframe
+
+
 def validate_dataframe(dataframe: pd.DataFrame) -> ValidationResult:
     """Validate raw input and return analysis-ready rows with structured issues.
 
@@ -245,28 +285,16 @@ def validate_dataframe(dataframe: pd.DataFrame) -> ValidationResult:
 
     total_rows = len(dataframe)
     report = ValidationReport(total_rows=total_rows)
-    missing_columns = [
-        column for column in REQUIRED_COLUMNS if column not in dataframe.columns
-    ]
-    if missing_columns:
+    dataframe = _validate_headers(dataframe, report)
+    if report.has_fatal_errors:
         report.excluded_rows = total_rows
-        report.fatal_errors.extend(
-            ValidationIssue(
-                level="Fatal",
-                code="MISSING_REQUIRED_COLUMN",
-                row=None,
-                field=column,
-                message=f"缺少必填字段：{column}。",
-            )
-            for column in missing_columns
-        )
         return ValidationResult(dataframe.iloc[0:0].copy(), report)
 
     raw_work = dataframe.copy(deep=True).reset_index(drop=True)
     work = raw_work.copy(deep=True)
     source_rows = pd.Series(range(2, total_rows + 2), index=work.index)
     errors: list[ValidationIssue] = []
-    warnings: list[ValidationIssue] = []
+    warnings = report.warnings
     error_positions: set[int] = set()
     warning_positions: set[int] = set()
     invalid_key_positions: set[int] = set()
@@ -313,39 +341,39 @@ def validate_dataframe(dataframe: pd.DataFrame) -> ValidationResult:
             lambda value: str(value).strip()
         )
 
-    parsed_dates = pd.Series([None] * total_rows, index=work.index, dtype=object)
-    for position in work.index[~missing_masks[DATE_COLUMN]]:
-        parsed = _strict_date(work.at[position, DATE_COLUMN])
+    parsed_dates: list[date | None] = [None] * total_rows
+    for position, value in work.loc[~missing_masks[DATE_COLUMN], DATE_COLUMN].items():
+        parsed = _strict_date(value)
         if parsed is None:
             add_issue(
                 "Error",
                 "INVALID_DATE_FORMAT",
                 int(position),
                 DATE_COLUMN,
-                f"日期必须严格使用 YYYY-MM-DD：{work.at[position, DATE_COLUMN]!r}。",
+                f"日期必须严格使用 YYYY-MM-DD：{value!r}。",
             )
         else:
-            parsed_dates.at[position] = parsed
-    work[DATE_COLUMN] = parsed_dates
+            parsed_dates[position] = parsed
+    work[DATE_COLUMN] = pd.Series(parsed_dates, index=work.index, dtype=object)
 
     for column in INTEGER_COLUMNS:
-        parsed_counts = pd.Series([pd.NA] * total_rows, index=work.index, dtype="Int64")
-        for position in work.index[~missing_masks[column]]:
-            parsed, error_code = _parse_count(work.at[position, column])
+        parsed_counts: list[int | None] = [None] * total_rows
+        for position, value in work.loc[~missing_masks[column], column].items():
+            parsed, error_code = _parse_count(value)
             if error_code is None:
-                parsed_counts.at[position] = parsed
+                parsed_counts[position] = parsed
                 continue
 
             if error_code == "INTEGER_OUT_OF_RANGE":
                 message = (
                     f"字段 {column} 超出 Int64 非负整数范围 "
-                    f"{COUNT_MIN_VALUE}..{COUNT_MAX_VALUE}：{work.at[position, column]!r}。"
+                    f"{COUNT_MIN_VALUE}..{COUNT_MAX_VALUE}：{value!r}。"
                 )
             elif error_code == "NEGATIVE_VALUE":
-                message = f"字段 {column} 不允许为负数：{work.at[position, column]!r}。"
+                message = f"字段 {column} 不允许为负数：{value!r}。"
             else:
                 message = (
-                    f"字段 {column} 必须是可转换的整数：{work.at[position, column]!r}。"
+                    f"字段 {column} 必须是可转换的整数：{value!r}。"
                 )
             add_issue(
                 "Error",
@@ -354,7 +382,7 @@ def validate_dataframe(dataframe: pd.DataFrame) -> ValidationResult:
                 column,
                 message,
             )
-        work[column] = parsed_counts
+        work[column] = pd.array(parsed_counts, dtype="Int64")
 
     for column in FLOAT_COLUMNS:
         raw_values = work[column]
@@ -428,10 +456,7 @@ def validate_dataframe(dataframe: pd.DataFrame) -> ValidationResult:
         for position in work.index
         if position not in invalid_key_positions
     ]
-    key_by_position = {
-        position: tuple(work.at[position, column] for column in BUSINESS_KEY_COLUMNS)
-        for position in valid_key_positions
-    }
+    key_by_position = list(work[list(BUSINESS_KEY_COLUMNS)].itertuples(index=False, name=None))
     representatives_by_key: dict[tuple[Any, ...], list[int]] = {}
     for position in valid_key_positions:
         if position in duplicate_positions:
@@ -504,5 +529,4 @@ def validate_dataframe(dataframe: pd.DataFrame) -> ValidationResult:
     report.excluded_rows = total_rows - report.valid_rows
     report.warning_rows = len(warning_positions)
     report.errors = errors
-    report.warnings = warnings
     return ValidationResult(clean_data=clean_data, report=report)

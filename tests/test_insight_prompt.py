@@ -8,6 +8,7 @@ from typing import Any, Callable
 
 import pytest
 
+from src.config import REQUIRED_COLUMNS
 from src.insight_prompt import (
     CONFIDENCE_LEVELS,
     CONTEXT_JSON_END,
@@ -33,6 +34,7 @@ from src.insight_prompt import (
     InsightPrompt,
     InsightPromptError,
     PriorityInsight,
+    build_generation_context,
     build_insight_prompt,
     build_insight_prompt_v1,
     validate_insight_output,
@@ -616,6 +618,41 @@ def test_context_at_v1_limit_is_explicitly_too_large_for_v2(
         build_insight_prompt(context)
 
     assert caught.value.code == PROMPT_TOO_LARGE
+
+
+def test_small_generation_preserves_the_full_context(sample_context: InsightContext) -> None:
+    assert build_generation_context(run_pipeline(SAMPLE_PATH, group_by="sku")) == sample_context
+
+
+@pytest.mark.parametrize("count", [80, 230])
+def test_generation_selects_whole_groups_and_limits_evidence_to_sent_records(count: int) -> None:
+    rows = [
+        f"2026-01-01,Amazon,US,商品-{i:04d},产品,2000,100,0,0,0,{i + 1},0,20"
+        for i in range(count)
+    ]
+    # This high-spend group is healthy. It counts towards totals but ranks below alerts.
+    rows.append("2026-01-01,Amazon,US,normal,产品,2000,100,40,40,20000,10000,0,5")
+    content = "\n".join([",".join(REQUIRED_COLUMNS), *rows]).encode()
+    result = run_pipeline(content, filename="ops.csv", group_by=["country", "sku"])
+    context = build_generation_context(result)
+    assert context == build_generation_context(result)
+    assert prompt_size(build_insight_prompt(context)) <= MAX_PROMPT_BYTES
+    scope = context.analysis_scope
+    assert scope["total_metric_group_count"] == count + 1
+    assert scope["total_diagnostic_signal_count"] == count * 4
+    assert scope["overall"]["base_measures"]["sales"] == 20000
+    assert scope["overall"]["base_measures"]["inventory"] == count * 20 + 5
+    assert 0 < len(context.metric_records) == scope["metric_group_count"] < count
+    assert len(context.diagnostic_signals) == scope["diagnostic_signal_count"]
+    groups = [record["group"]["sku"] for record in context.metric_records]
+    assert groups[0] == f"商品-{count - 1:04d}"
+    assert [signal["group"]["sku"] for signal in context.diagnostic_signals] == [
+        sku for sku in groups for _ in range(4)
+    ]
+    payload = valid_payload(context)
+    payload["priority_insights"][0]["scope"]["sku"] = "商品-0000"
+    with pytest.raises(InsightOutputError):
+        validate_insight_output(payload, context=context)
 
 
 def test_prompt_limit_is_applied_after_context_builder(

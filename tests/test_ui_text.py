@@ -91,6 +91,7 @@ def test_group_labels_preserve_internal_options() -> None:
 def test_validation_and_diagnostic_maps_are_complete() -> None:
     assert set(ui.VALIDATION_MESSAGES) == set("""
         MISSING_REQUIRED_COLUMN MISSING_REQUIRED_VALUE INVALID_DATE_FORMAT
+        DUPLICATE_COLUMN NORMALIZED_COLUMN
         INVALID_NUMERIC_VALUE NEGATIVE_VALUE INTEGER_OUT_OF_RANGE CLICKS_GT_IMPRESSIONS
         EXACT_DUPLICATE BUSINESS_KEY_CONFLICT ORDERS_GT_CLICKS REFUNDS_GT_ORDERS
     """.split())

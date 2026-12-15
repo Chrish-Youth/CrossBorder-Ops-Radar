@@ -89,6 +89,13 @@ def upload_and_run(
     return at.button("run_analysis").click().run(timeout=20)
 
 
+def prepare_excel(at: AppTest) -> None:
+    assert at.session_state["excel_bytes"] is None
+    assert not at.download_button
+    at.button("prepare_excel_report").click().run(timeout=20)
+    assert not at.exception
+
+
 def workbook_from_session(at: AppTest):
     excel_bytes = at.session_state["excel_bytes"]
     assert excel_bytes is not None
@@ -475,6 +482,22 @@ def test_uploaded_file_is_ready_but_not_analyzed_until_button_click() -> None:
     assert at.session_state["pipeline_result"] is None
 
 
+def test_excel_is_built_only_on_request_and_reused_on_rerun(monkeypatch) -> None:
+    from unittest.mock import Mock
+
+    build = Mock(wraps=report_module.build_report_data)
+    export = Mock(wraps=report_module.generate_excel_report)
+    monkeypatch.setattr(report_module, "build_report_data", build)
+    monkeypatch.setattr(report_module, "generate_excel_report", export)
+    at = upload_and_run(SAMPLE_PATH.name, SAMPLE_PATH.read_bytes())
+    assert not build.called and not export.called
+    prepare_excel(at)
+    at.run()
+    assert build.call_count == export.call_count == 1
+    assert at.session_state["excel_bytes"].startswith(b"PK")
+    assert len(at.download_button) == 1
+
+
 def test_sample_success_ui_shows_validation_metrics_diagnostics_and_download() -> None:
     at = upload_and_run(SAMPLE_PATH.name, SAMPLE_PATH.read_bytes())
 
@@ -497,6 +520,7 @@ def test_sample_success_ui_shows_validation_metrics_diagnostics_and_download() -
         ('警告问题数', "3"),
     ]
     assert [len(table.value) for table in at.dataframe] == [11, 12, 11]
+    prepare_excel(at)
     assert len(at.download_button) == 1
     assert at.session_state["excel_bytes"].startswith(b"PK")
     assert at.session_state["download_filename"] == (
@@ -516,6 +540,7 @@ def test_xlsx_upload_runs_through_pipeline_without_ui_format_sniffing() -> None:
 
     assert list(at.exception) == []
     assert '运营指标' in [heading.value for heading in at.subheader]
+    prepare_excel(at)
     assert len(at.download_button) == 1
     assert at.session_state["pipeline_result"].metrics["sku"].tolist() == [
         "SKU-A"
@@ -541,7 +566,19 @@ def test_validation_failed_ui_hides_metrics_but_keeps_excel_download() -> None:
     assert at.dataframe[0].value["code"].tolist() == [
         "MISSING_REQUIRED_COLUMN"
     ]
+    prepare_excel(at)
     assert len(at.download_button) == 1
+
+
+def test_conflicting_sales_columns_produce_a_downloadable_issue_without_metrics() -> None:
+    content = csv_content(make_row(**{" Sales ": 999}), columns=(*REQUIRED_COLUMNS, " Sales "))
+    at = upload_and_run("ambiguous.csv", content)
+    assert at.session_state["pipeline_result"].status is PipelineStatus.VALIDATION_FAILED
+    assert at.dataframe[0].value["code"].tolist() == ["DUPLICATE_COLUMN"]
+    prepare_excel(at)
+    workbook = workbook_from_session(at)
+    assert list(workbook["Validation Issues"].values)[1][:4] == ("Fatal", "DUPLICATE_COLUMN", 1, "sales")
+    assert workbook["Metrics"]["A1"].value == VALIDATION_FAILED_MESSAGE
 
 
 def test_loader_error_ui_is_structured_and_clears_results() -> None:
@@ -638,6 +675,7 @@ def test_report_error_ui_keeps_analysis_and_disables_download(
     monkeypatch.setattr(report_module, "generate_excel_report", fail_report)
     at = upload_and_run(SAMPLE_PATH.name, SAMPLE_PATH.read_bytes())
 
+    prepare_excel(at)
     assert list(at.exception) == []
     assert at.session_state["pipeline_result"].metrics is not None
     assert at.session_state["pipeline_result"].diagnostics is not None
@@ -657,6 +695,7 @@ def test_report_error_ui_keeps_analysis_and_disables_download(
 def test_success_then_loader_failure_does_not_leak_previous_results() -> None:
     at = upload_and_run(SAMPLE_PATH.name, SAMPLE_PATH.read_bytes())
     assert at.session_state["pipeline_result"] is not None
+    prepare_excel(at)
     assert at.session_state["excel_bytes"] is not None
 
     at.file_uploader("operations_data_upload").upload(
@@ -666,7 +705,6 @@ def test_success_then_loader_failure_does_not_leak_previous_results() -> None:
     ).run()
 
     assert at.session_state["pipeline_result"] is None
-    assert at.session_state["report_data"] is None
     assert at.session_state["excel_bytes"] is None
     assert at.session_state["report_error"] is None
     assert len(at.dataframe) == 0
@@ -676,7 +714,6 @@ def test_success_then_loader_failure_does_not_leak_previous_results() -> None:
 
     assert [error.value for error in at.error] == ['文件加载失败。']
     assert at.session_state["pipeline_result"] is None
-    assert at.session_state["report_data"] is None
     assert at.session_state["excel_bytes"] is None
     assert at.session_state["report_error"] is None
     assert len(at.dataframe) == 0
@@ -702,7 +739,6 @@ def test_success_then_pipeline_error_and_same_session_recovery(
     at.button("run_analysis").click().run(timeout=20)
 
     assert at.session_state["pipeline_result"] is None
-    assert at.session_state["report_data"] is None
     assert at.session_state["excel_bytes"] is None
     assert at.session_state["report_error"] is None
     assert at.session_state["analysis_error"].code == "RECOVERY_PIPELINE_ERROR"
@@ -726,6 +762,7 @@ def test_success_then_pipeline_error_and_same_session_recovery(
     assert at.session_state["pipeline_result"].status is PipelineStatus.SUCCESS
     assert len(at.session_state["pipeline_result"].metrics) == 12
     assert len(at.session_state["pipeline_result"].diagnostics) == 11
+    prepare_excel(at)
     assert at.session_state["excel_bytes"].startswith(b"PK")
     assert len(at.download_button) == 1
     assert not any("RECOVERY_PIPELINE_ERROR" in error.value for error in at.error)
@@ -745,7 +782,6 @@ def test_unexpected_error_logs_traceback_and_clears_previous_success(
     at.button("run_analysis").click().run(timeout=20)
 
     assert at.session_state["pipeline_result"] is None
-    assert at.session_state["report_data"] is None
     assert at.session_state["excel_bytes"] is None
     assert at.session_state["report_error"] is None
     assert at.session_state["analysis_error"].code == (
@@ -782,6 +818,7 @@ def test_report_error_then_same_input_success_clears_error_and_restores_download
     monkeypatch.setattr(report_module, "generate_excel_report", fail_report)
     at = upload_and_run(SAMPLE_PATH.name, SAMPLE_PATH.read_bytes())
 
+    prepare_excel(at)
     assert at.session_state["pipeline_result"].status is PipelineStatus.SUCCESS
     assert len(at.session_state["pipeline_result"].metrics) == 12
     assert len(at.session_state["pipeline_result"].diagnostics) == 11
@@ -794,7 +831,7 @@ def test_report_error_then_same_input_success_clears_error_and_restores_download
         "generate_excel_report",
         original_generate_excel_report,
     )
-    at.button("run_analysis").click().run(timeout=20)
+    prepare_excel(at)
 
     assert list(at.exception) == []
     assert at.session_state["analysis_error"] is None
@@ -811,6 +848,7 @@ def test_same_uploaded_file_can_run_twice_without_pointer_consumption() -> None:
     first_diagnostics = at.session_state["pipeline_result"].diagnostics.copy(
         deep=True
     )
+    prepare_excel(at)
     assert at.session_state["excel_bytes"].startswith(b"PK")
 
     at.button("run_analysis").click().run(timeout=20)
@@ -826,6 +864,7 @@ def test_same_uploaded_file_can_run_twice_without_pointer_consumption() -> None:
         at.session_state["pipeline_result"].diagnostics,
         first_diagnostics,
     )
+    prepare_excel(at)
     assert at.session_state["excel_bytes"].startswith(b"PK")
     assert len(at.download_button) == 1
 
@@ -846,7 +885,6 @@ def test_upload_change_invalidates_old_analysis_state() -> None:
     assert len(at.download_button) == 0
     assert at.session_state["pipeline_result"] is None
     assert at.session_state["analysis_signature"] is None
-    assert at.session_state["report_data"] is None
     assert at.session_state["excel_bytes"] is None
     assert at.session_state["report_error"] is None
     assert at.session_state["analysis_error"] is None
@@ -865,7 +903,6 @@ def test_group_by_change_invalidates_old_analysis_state() -> None:
     assert len(at.download_button) == 0
     assert at.session_state["pipeline_result"] is None
     assert at.session_state["analysis_signature"] is None
-    assert at.session_state["report_data"] is None
     assert at.session_state["excel_bytes"] is None
     assert at.session_state["report_error"] is None
     assert at.session_state["analysis_error"] is None
@@ -884,6 +921,7 @@ def test_group_by_change_can_be_rerun_at_new_grain() -> None:
 
 def test_group_by_change_replaces_sku_workbook_with_overall_workbook() -> None:
     at = upload_and_run(SAMPLE_PATH.name, SAMPLE_PATH.read_bytes())
+    prepare_excel(at)
     sku_bytes = at.session_state["excel_bytes"]
     sku_workbook = workbook_from_session(at)
 
@@ -898,6 +936,7 @@ def test_group_by_change_replaces_sku_workbook_with_overall_workbook() -> None:
     assert [message.value for message in at.info] == ['文件已就绪，点击“运行分析”。']
 
     at.button("run_analysis").click().run(timeout=20)
+    prepare_excel(at)
     overall_workbook = workbook_from_session(at)
     overall_summary = workbook_summary_values(overall_workbook)
 
@@ -911,6 +950,7 @@ def test_group_by_change_replaces_sku_workbook_with_overall_workbook() -> None:
 
 def test_success_workbook_is_replaced_by_current_fatal_workbook() -> None:
     at = upload_and_run(SAMPLE_PATH.name, SAMPLE_PATH.read_bytes())
+    prepare_excel(at)
     success_bytes = at.session_state["excel_bytes"]
     columns = tuple(column for column in REQUIRED_COLUMNS if column != "sku")
 
@@ -924,6 +964,7 @@ def test_success_workbook_is_replaced_by_current_fatal_workbook() -> None:
     assert len(at.download_button) == 0
 
     at.button("run_analysis").click().run(timeout=20)
+    prepare_excel(at)
     fatal_workbook = workbook_from_session(at)
     fatal_summary = workbook_summary_values(fatal_workbook)
     validation_sheet = fatal_workbook["Validation Issues"]
@@ -974,6 +1015,7 @@ def test_lightweight_large_tables_render_all_rows_without_html_conversion() -> N
     assert [len(table.value) for table in at.dataframe] == [1000, 1000]
     assert len(at.session_state["pipeline_result"].metrics) == 1000
     assert len(at.session_state["pipeline_result"].diagnostics) == 1000
+    prepare_excel(at)
     assert at.session_state["excel_bytes"].startswith(b"PK")
     assert len(at.download_button) == 1
 
@@ -997,6 +1039,7 @@ def test_no_diagnostics_ui_uses_explicit_empty_state() -> None:
         for message in at.info
     )
     assert len(at.dataframe) == 1
+    prepare_excel(at)
     assert len(at.download_button) == 1
 
 
@@ -1005,7 +1048,7 @@ def test_chinese_table_headers_and_csv_source_remain_separate() -> None:
     at = upload_and_run(SAMPLE_PATH.name, SAMPLE_PATH.read_bytes())
     assert list(at.exception) == []
     result = at.session_state["pipeline_result"]
-    report = at.session_state["report_data"]
+    report = report_module.build_report_data(result)
     before = deepcopy(result.diagnostics.to_dict("records"))
     expected = [
         report.validation_issues,
@@ -1038,7 +1081,7 @@ def test_chinese_table_headers_and_csv_source_remain_separate() -> None:
     assert json.dumps(result.diagnostics.to_dict("records"), sort_keys=True, default=str) == json.dumps(before, sort_keys=True, default=str)
     at.run()
     assert list(at.exception) == []
-    pd.testing.assert_frame_equal(at.session_state["report_data"].validation_issues, expected[0])
+    pd.testing.assert_frame_equal(at.dataframe[0].value, expected[0])
 
 
 @pytest.mark.parametrize("option,limit", [
@@ -1056,7 +1099,8 @@ def test_table_limit_fallback_preserves_every_row_and_csv_value(option: str, lim
     assert at.dataframe[2].proto.arrow_data.styler.display_values == b""
     assert json.loads(at.dataframe[2].proto.columns)["message"]["label"] == "说明"
     assert not any("<table" in item.value for item in at.markdown)
-    pd.testing.assert_frame_equal(at.dataframe[0].value, at.session_state["report_data"].validation_issues)
+    report = report_module.build_report_data(at.session_state["pipeline_result"])
+    pd.testing.assert_frame_equal(at.dataframe[0].value, report.validation_issues)
 
 
 @pytest.mark.parametrize("code", sorted(ui.ERROR_MESSAGES))
@@ -1098,6 +1142,7 @@ def test_app_owned_keys_are_stable_and_group_display_does_not_change_value() -> 
     assert at.selectbox("analysis_level").value == "Overall"
     assert at.selectbox("analysis_level").options[0] == "整体"
     assert at.button("run_analysis").label == "运行分析"
+    prepare_excel(at)
     assert at.download_button("download_excel_report").label == "下载 Excel 报表"
     signature = at.session_state["analysis_signature"]
     assert signature == app.build_analysis_signature(SAMPLE_PATH.read_bytes(), SAMPLE_PATH.name, None)

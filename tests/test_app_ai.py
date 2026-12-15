@@ -7,6 +7,8 @@ import pytest
 from streamlit.testing.v1 import AppTest
 
 from src import deepseek_provider, ui_text as ui
+from src.config import REQUIRED_COLUMNS
+from src.insight_prompt import MAX_PROMPT_BYTES
 from src.insight_provider import (
     PROVIDER_TIMEOUT,
     InsightProviderError,
@@ -58,6 +60,7 @@ def visible_text(at):
 def test_without_key_analysis_and_download_work_before_and_after_ai_click(monkeypatch):
     monkeypatch.delenv("DEEPSEEK_API_KEY", raising=False)
     at = analyze(ROOT / "data/demo/interview_success.xlsx")
+    at.button("prepare_excel_report").click().run()
     workbook = at.session_state["excel_bytes"]
     assert workbook and not at.error
     assert "DEEPSEEK_API_KEY" not in visible_text(at)
@@ -81,7 +84,35 @@ def test_generate_once_and_passive_reruns_keep_the_result(provider):
     at.button("run_analysis").click().run()
     assert provider.call_count == 1
     assert SUMMARY in visible_text(at)
+    at.button("prepare_excel_report").click().run()
+    assert provider.call_count == 1
+    assert SUMMARY in visible_text(at)
     assert len(at.download_button) == 1
+
+
+def test_large_upload_sends_bounded_detail_once_and_preserves_coverage_on_failure(
+    provider, tmp_path,
+):
+    source = tmp_path / "large.csv"
+    lines = [",".join(REQUIRED_COLUMNS)]
+    for i in range(80):
+        lines.append(f"2026-01-01,Amazon,US,SKU-{i:04d},Product,2000,100,0,0,0,50,0,20")
+    source.write_text("\n".join(lines), encoding="utf-8")
+    at = analyze(source)
+    generate(at)
+    assert provider.call_count == 1
+    prompt = provider.last_prompt
+    assert len((prompt.system_prompt + prompt.user_prompt).encode()) <= MAX_PROMPT_BYTES
+    coverage = at.session_state["ai_coverage"]
+    assert "/80 个分组" in coverage and "/320 条诊断信号" in coverage
+    assert coverage in visible_text(at)
+    assert len(at.session_state["pipeline_result"].diagnostics) == 320
+    provider.error = InsightProviderError(PROVIDER_TIMEOUT, "SENSITIVE")
+    generate(at)
+    assert coverage in visible_text(at)
+    assert SUMMARY in visible_text(at)
+    at.selectbox("analysis_level").select("Overall").run()
+    assert at.session_state["ai_coverage"] is None
 
 
 def test_timeout_requires_manual_retry_and_usage_is_optional(provider):

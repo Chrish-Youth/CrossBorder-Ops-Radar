@@ -200,29 +200,29 @@ def _sum_counts(
 
 
 def _sum_count_field(
-    dataframe: pd.DataFrame,
+    columns: dict[str, pd.api.extensions.ExtensionArray],
     positions: Sequence[int],
     field_name: str,
     group_key: tuple[Any, ...],
 ) -> int:
-    series = dataframe[field_name]
+    series = columns[field_name]
     return _sum_counts(
-        [series.iloc[position] for position in positions],
+        [series[position] for position in positions],
         field_name,
         group_key,
     )
 
 
 def _sum_money_field(
-    dataframe: pd.DataFrame,
+    columns: dict[str, pd.api.extensions.ExtensionArray],
     positions: Sequence[int],
     field_name: str,
     group_key: tuple[Any, ...],
 ) -> float:
     values: list[float] = []
-    series = dataframe[field_name]
+    series = columns[field_name]
     for position in positions:
-        value = series.iloc[position]
+        value = series[position]
         try:
             parsed = float(value)
         except (TypeError, ValueError) as exc:
@@ -253,20 +253,20 @@ def _sum_money_field(
 
 
 def _aggregate_inventory(
-    dataframe: pd.DataFrame,
+    columns: dict[str, pd.api.extensions.ExtensionArray],
     positions: Sequence[int],
     dimensions: tuple[str, ...],
     group_key: tuple[Any, ...],
 ) -> int:
     if "date" in dimensions:
-        return _sum_count_field(dataframe, positions, "inventory", group_key)
+        return _sum_count_field(columns, positions, "inventory", group_key)
 
     latest_by_entity: dict[tuple[Any, ...], tuple[Any, Any]] = {}
     for position in positions:
         entity_key = tuple(
-            dataframe[column].iloc[position] for column in INVENTORY_ENTITY_KEY
+            columns[column][position] for column in INVENTORY_ENTITY_KEY
         )
-        current_date = dataframe["date"].iloc[position]
+        current_date = columns["date"][position]
         existing = latest_by_entity.get(entity_key)
         try:
             is_latest = existing is None or current_date > existing[0]
@@ -278,7 +278,7 @@ def _aggregate_inventory(
         if is_latest:
             latest_by_entity[entity_key] = (
                 current_date,
-                dataframe["inventory"].iloc[position],
+                columns["inventory"][position],
             )
 
     return _sum_counts(
@@ -354,25 +354,27 @@ def _calculate_metrics(
     if dataframe.empty:
         return _empty_metrics_dataframe(dataframe, dimensions)
 
+    # Read nullable arrays once, preserving integer precision and positional access.
+    columns = {name: dataframe[name].array for name in METRIC_INPUT_COLUMNS}
     records: list[dict[str, Any]] = []
     for group_key, positions in _group_positions(dataframe, dimensions):
         record: dict[str, Any] = dict(zip(dimensions, group_key))
         for field_name in FLOW_COUNT_MEASURES:
             record[field_name] = _sum_count_field(
-                dataframe,
+                columns,
                 positions,
                 field_name,
                 group_key,
             )
         for field_name in MONEY_MEASURES:
             record[field_name] = _sum_money_field(
-                dataframe,
+                columns,
                 positions,
                 field_name,
                 group_key,
             )
         record["inventory"] = _aggregate_inventory(
-            dataframe,
+            columns,
             positions,
             dimensions,
             group_key,

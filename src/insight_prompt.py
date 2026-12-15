@@ -3,12 +3,23 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 import json
 from math import isfinite
 from typing import Any, Callable
 
-from src.insights import INSIGHT_CONTEXT_VERSION, InsightContext
+from src.insights import (
+    INSIGHT_CONTEXT_TOO_LARGE,
+    INSIGHT_CONTEXT_VERSION,
+    MAX_INSIGHT_DIAGNOSTIC_SIGNALS,
+    MAX_INSIGHT_METRIC_RECORDS,
+    InsightContext,
+    InsightContextError,
+    build_insight_context,
+    build_overview_context,
+    ranked_insight_groups,
+)
+from src.pipeline import PipelineResult
 
 INSIGHT_PROMPT_VERSION = "2"
 INSIGHT_OUTPUT_VERSION = "2"
@@ -137,6 +148,9 @@ contract. Express hypotheses with cautious Chinese uncertainty language such as
 evidence codes, technical identifiers, metric acronyms, numbers, currencies,
 Provider/model identifiers, and source scope values unchanged; do not translate
 those contract or source values.
+
+When analysis_scope.overall is present, use it for whole-period totals. State
+the detail coverage in the summary and never generalize from the selected groups.
 """.strip()
 
 
@@ -231,9 +245,13 @@ def _context_json(context: object) -> str:
         raise _invalid_prompt(
             f"不支持的 InsightContext version：{context.version!r}。"
         )
+    return _prompt_json(context)
+
+
+def _prompt_json(value: object) -> str:
     try:
         serialized = json.dumps(
-            context.to_dict(),
+            value.to_dict() if isinstance(value, InsightContext) else value,
             ensure_ascii=False,
             sort_keys=True,
             allow_nan=False,
@@ -409,6 +427,57 @@ def build_insight_prompt(context: InsightContext) -> InsightPrompt:
         version=INSIGHT_PROMPT_VERSION,
         system_prompt=_SYSTEM_PROMPT_V2,
         user_prompt_builder=_user_prompt_v2,
+    )
+
+
+def build_generation_context(result: PipelineResult) -> InsightContext:
+    """Fit actual UTF-8 prompt bytes before making a single provider request."""
+    try:
+        full = build_insight_context(result)
+        build_insight_prompt(full)
+        return full
+    except InsightContextError as error:
+        if error.code != INSIGHT_CONTEXT_TOO_LARGE:
+            raise
+    except InsightPromptError as error:
+        if error.code != PROMPT_TOO_LARGE:
+            raise
+
+    overview = build_overview_context(result)
+    empty = build_insight_prompt(overview)
+    remaining = MAX_PROMPT_BYTES - _prompt_size(empty.system_prompt, empty.user_prompt)
+    metrics: list[dict[str, Any]] = []
+    signals: list[dict[str, Any]] = []
+    for metric, group_signals in ranked_insight_groups(result):
+        if len(metrics) >= MAX_INSIGHT_METRIC_RECORDS:
+            break
+        if len(signals) + len(group_signals) > MAX_INSIGHT_DIAGNOSTIC_SIGNALS:
+            break
+        # Account for compact JSON list separators and the two zero counts
+        # already present in the empty prompt. Use the same escaping as the SDK input.
+        metric_count = len(metrics) + 1
+        signal_count = len(signals) + len(group_signals)
+        count_growth = len(str(metric_count)) + len(str(signal_count)) - 2
+        added = len(_prompt_json(metric).encode("utf-8")) + int(bool(metrics))
+        if group_signals:
+            added += len(_prompt_json(group_signals).encode("utf-8")) - 2 + int(bool(signals))
+        if added + count_growth > remaining:
+            if metrics:
+                break
+            continue
+        metrics.append(metric)
+        signals.extend(group_signals)
+        remaining -= added
+
+    return replace(
+        overview,
+        analysis_scope={
+            **overview.analysis_scope,
+            "metric_group_count": len(metrics),
+            "diagnostic_signal_count": len(signals),
+        },
+        metric_records=tuple(metrics),
+        diagnostic_signals=tuple(signals),
     )
 
 

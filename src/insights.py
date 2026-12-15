@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -14,7 +15,13 @@ from typing import Any
 import pandas as pd
 
 from src.diagnostics import DIAGNOSTIC_ISSUE_COLUMNS
-from src.metrics import BASE_MEASURES, DERIVED_METRICS, GROUP_DIMENSIONS
+from src.metrics import (
+    BASE_MEASURES,
+    DERIVED_METRICS,
+    GROUP_DIMENSIONS,
+    MetricsCalculationError,
+    calculate_metrics,
+)
 from src.pipeline import PipelineResult, PipelineStatus
 from src.validator import ValidationResult
 
@@ -323,96 +330,118 @@ def _group_record(
     }
 
 
-def _metric_records(
-    metrics: pd.DataFrame,
-    dimensions: tuple[str, ...],
-) -> tuple[dict[str, Any], ...]:
-    records: list[dict[str, Any]] = []
-    for position in range(len(metrics)):
-        path = f"metric_records[{position}]"
-        records.append(
-            {
-                "group": _group_record(
-                    metrics,
-                    position,
-                    dimensions,
-                    path=path,
-                ),
-                "base_measures": {
-                    column: _normalize_value(
-                        metrics[column].iloc[position],
-                        path=f"{path}.base_measures.{column}",
-                    )
-                    for column in BASE_MEASURES
-                },
-                "derived_metrics": {
-                    column: _normalize_value(
-                        metrics[column].iloc[position],
-                        path=f"{path}.derived_metrics.{column}",
-                    )
-                    for column in DERIVED_METRICS
-                },
-            }
+def _metric_record(
+    metrics: pd.DataFrame, position: int, dimensions: tuple[str, ...],
+) -> dict[str, Any]:
+    path = f"metric_records[{position}]"
+    return {
+        "group": _group_record(metrics, position, dimensions, path=path),
+        "base_measures": {
+            column: _normalize_value(
+                metrics[column].iloc[position], path=f"{path}.base_measures.{column}",
+            )
+            for column in BASE_MEASURES
+        },
+        "derived_metrics": {
+            column: _normalize_value(
+                metrics[column].iloc[position], path=f"{path}.derived_metrics.{column}",
+            )
+            for column in DERIVED_METRICS
+        },
+    }
+
+
+def _diagnostic_signal(
+    diagnostics: pd.DataFrame, position: int, dimensions: tuple[str, ...],
+) -> dict[str, Any]:
+    path = f"diagnostic_signals[{position}]"
+    signal: dict[str, Any] = {
+        "group": _group_record(diagnostics, position, dimensions, path=path)
+    }
+    for column in DIAGNOSTIC_ISSUE_COLUMNS:
+        signal[column] = _normalize_value(
+            diagnostics[column].iloc[position],
+            path=f"{path}.{column}",
+            max_container_depth=MAX_INSIGHT_EVIDENCE_DEPTH if column == "evidence" else None,
         )
-    return tuple(records)
+    return signal
 
 
-def _diagnostic_signals(
-    diagnostics: pd.DataFrame,
-    dimensions: tuple[str, ...],
-) -> tuple[dict[str, Any], ...]:
-    signals: list[dict[str, Any]] = []
-    for position in range(len(diagnostics)):
-        path = f"diagnostic_signals[{position}]"
-        signal: dict[str, Any] = {
-            "group": _group_record(
-                diagnostics,
-                position,
-                dimensions,
-                path=path,
-            )
-        }
-        for column in DIAGNOSTIC_ISSUE_COLUMNS:
-            signal[column] = _normalize_value(
-                diagnostics[column].iloc[position],
-                path=f"{path}.{column}",
-                max_container_depth=(
-                    MAX_INSIGHT_EVIDENCE_DEPTH
-                    if column == "evidence"
-                    else None
-                ),
-            )
-        signals.append(signal)
-    return tuple(signals)
+def _analysis_scope(result: PipelineResult, dimensions: tuple[str, ...]) -> dict[str, Any]:
+    report = result.validation.report
+    return {
+        "group_dimensions": list(dimensions),
+        "valid_rows": _validation_count(report.valid_rows, field_name="valid_rows"),
+        "excluded_rows": _validation_count(report.excluded_rows, field_name="excluded_rows"),
+        "warning_rows": _validation_count(report.warning_rows, field_name="warning_rows"),
+    }
 
 
 def build_insight_context(pipeline_result: PipelineResult) -> InsightContext:
-    """Build a bounded context without recomputing or reordering business facts."""
-
+    """Build a complete bounded snapshot for callers requiring every group."""
     result, metrics, diagnostics, dimensions = _validate_input(pipeline_result)
     _check_record_limits(metrics, diagnostics)
-    report = result.validation.report
-    analysis_scope = {
-        "group_dimensions": list(dimensions),
-        "metric_group_count": len(metrics),
-        "diagnostic_signal_count": len(diagnostics),
-        "valid_rows": _validation_count(
-            report.valid_rows,
-            field_name="valid_rows",
-        ),
-        "excluded_rows": _validation_count(
-            report.excluded_rows,
-            field_name="excluded_rows",
-        ),
-        "warning_rows": _validation_count(
-            report.warning_rows,
-            field_name="warning_rows",
-        ),
-    }
     return InsightContext(
         version=INSIGHT_CONTEXT_VERSION,
-        analysis_scope=analysis_scope,
-        metric_records=_metric_records(metrics, dimensions),
-        diagnostic_signals=_diagnostic_signals(diagnostics, dimensions),
+        analysis_scope={
+            **_analysis_scope(result, dimensions),
+            "metric_group_count": len(metrics),
+            "diagnostic_signal_count": len(diagnostics),
+        },
+        metric_records=tuple(_metric_record(metrics, i, dimensions) for i in range(len(metrics))),
+        diagnostic_signals=tuple(
+            _diagnostic_signal(diagnostics, i, dimensions) for i in range(len(diagnostics))
+        ),
         limitations=INSIGHT_CONTEXT_LIMITATIONS,
     )
+
+
+def build_overview_context(result: PipelineResult) -> InsightContext:
+    """Keep whole-period values independent of which detailed groups fit."""
+    _, metrics, diagnostics, dimensions = _validate_input(result)
+    scope = _analysis_scope(result, dimensions)
+    scope["total_metric_group_count"] = len(metrics)
+    scope["total_diagnostic_signal_count"] = len(diagnostics)
+    scope["metric_group_count"] = 0
+    scope["diagnostic_signal_count"] = 0
+    try:
+        overall = calculate_metrics(result.validation.clean_data)
+    except MetricsCalculationError as exc:
+        raise _invalid_input("无法计算全量经营汇总。") from exc
+    if not overall.empty:
+        scope["overall"] = _metric_record(overall, 0, ())
+    return InsightContext(
+        version=INSIGHT_CONTEXT_VERSION,
+        analysis_scope=scope,
+        metric_records=(),
+        diagnostic_signals=(),
+        limitations=(
+            *INSIGHT_CONTEXT_LIMITATIONS,
+            "Detail is limited to selected groups. Overall metrics cover all valid rows.",
+        ),
+    )
+
+
+def ranked_insight_groups(
+    result: PipelineResult,
+) -> Iterator[tuple[dict[str, Any], list[dict[str, Any]]]]:
+    """Yield each metric with all its signals, prioritizing anomalies and spend."""
+    _, metrics, diagnostics, dimensions = _validate_input(result)
+    if not dimensions:
+        return
+    columns = list(dimensions)
+    by_group: dict[tuple[Any, ...], list[int]] = {}
+    for i, key in enumerate(diagnostics[columns].itertuples(index=False, name=None)):
+        by_group.setdefault(key, []).append(i)
+
+    keys = list(metrics[columns].itertuples(index=False, name=None))
+    spend = metrics["ad_spend"].tolist()
+    sales = metrics["sales"].tolist()
+
+    def priority(i: int) -> tuple:
+        return (keys[i] not in by_group, -spend[i], -sales[i], keys[i])
+
+    for i in sorted(range(len(keys)), key=priority):
+        yield _metric_record(metrics, i, dimensions), [
+            _diagnostic_signal(diagnostics, j, dimensions) for j in by_group.get(keys[i], ())
+        ]

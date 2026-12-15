@@ -132,7 +132,8 @@ def _validate_pipeline_result(pipeline_result: object) -> PipelineResult:
     return pipeline_result
 
 
-def _validation_issues_dataframe(validation: ValidationResult) -> pd.DataFrame:
+def validation_issues_dataframe(validation: ValidationResult) -> pd.DataFrame:
+    """Build the issue list shared by the page and the workbook."""
     records = [issue.to_dict() for issue in validation.report.issues]
     if not records:
         return pd.DataFrame(
@@ -196,7 +197,7 @@ def build_report_data(pipeline_result: PipelineResult) -> ReportData:
     result = _validate_pipeline_result(pipeline_result)
     return ReportData(
         summary=_summary_dataframe(result),
-        validation_issues=_validation_issues_dataframe(result.validation),
+        validation_issues=validation_issues_dataframe(result.validation),
         metrics=None if result.metrics is None else _copy_dataframe(result.metrics),
         diagnostics=(
             None

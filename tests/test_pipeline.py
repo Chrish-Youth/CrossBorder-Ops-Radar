@@ -108,6 +108,45 @@ def csv_content(
     return text.getvalue().encode("utf-8")
 
 
+def file_with_headers(frame: pd.DataFrame, extension: str) -> bytes:
+    if extension == "csv":
+        return frame.to_csv(index=False).encode("utf-8-sig")
+    buffer = BytesIO()
+    frame.to_excel(buffer, index=False, engine="openpyxl")
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("extension", ["csv", "xlsx"])
+@pytest.mark.parametrize("second_header", ["sales", " Sales ", "SALES"])
+def test_ambiguous_headers_stop_analysis_before_pandas_can_hide_duplicates(
+    extension: str, second_header: str,
+) -> None:
+    data = pd.DataFrame([make_row()])
+    data.insert(len(data.columns), second_header, [999], allow_duplicates=True)
+    result = run_pipeline(file_with_headers(data, extension), filename=f"ops.{extension}")
+    assert result.status is PipelineStatus.VALIDATION_FAILED
+    assert result.metrics is result.diagnostics is None
+    report = result.validation.report
+    assert report.excluded_rows == 1
+    assert [(i.code, i.field, i.row) for i in report.issues] == [("DUPLICATE_COLUMN", "sales", 1)]
+
+
+@pytest.mark.parametrize("extension", ["csv", "xlsx"])
+def test_unambiguous_header_correction_is_reported_without_counting_a_data_row(
+    extension: str,
+) -> None:
+    data = pd.DataFrame([make_row(sku="00123")]).rename(columns={"sales": " Sales ", "sku": "SKU"})
+    result = run_pipeline(file_with_headers(data, extension), filename=f"ops.{extension}", group_by="sku")
+    assert result.status is PipelineStatus.SUCCESS
+    assert result.metrics.loc[0, "gmv"] == 200
+    assert result.metrics.loc[0, "sku"] == "00123"
+    report = result.validation.report
+    assert report.warning_rows == 0
+    assert [(i.code, i.field, i.row) for i in report.issues] == [
+        ("NORMALIZED_COLUMN", "sku", 1), ("NORMALIZED_COLUMN", "sales", 1)
+    ]
+
+
 def test_execution_order_and_stage_results_are_passed_by_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

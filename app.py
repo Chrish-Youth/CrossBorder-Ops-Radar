@@ -18,13 +18,24 @@ from src import ui_text as ui
 
 from src.deepseek_provider import DeepSeekInsightProvider
 from src.diagnostics import DiagnosticsError
-from src.insight_prompt import InsightOutput, InsightOutputError, InsightPromptError
+from src.insight_prompt import (
+    InsightOutput,
+    InsightOutputError,
+    InsightPromptError,
+    build_generation_context,
+)
 from src.insight_provider import InsightProviderError, generate_insight_with_metadata
-from src.insights import InsightContextError, build_insight_context
+from src.insights import InsightContextError
 from src.loader import DataLoadError
 from src.metrics import MetricsCalculationError
 from src.pipeline import PipelineError, PipelineResult, PipelineStatus, run_pipeline
-from src.report import ReportData, ReportError, build_report_data, generate_excel_report
+from src.report import (
+    ReportData,
+    ReportError,
+    build_report_data,
+    generate_excel_report,
+    validation_issues_dataframe,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -58,7 +69,6 @@ GROUP_BY_OPTIONS: dict[str, list[str] | None] = {
 _ANALYSIS_SESSION_DEFAULTS: dict[str, Any] = {
     "analysis_signature": None,
     "pipeline_result": None,
-    "report_data": None,
     "excel_bytes": None,
     "report_error": None,
     "analysis_error": None,
@@ -68,6 +78,7 @@ _ANALYSIS_SESSION_DEFAULTS: dict[str, Any] = {
 _SESSION_DEFAULTS: dict[str, Any] = {
     **_ANALYSIS_SESSION_DEFAULTS,
     "ai_generation": None,
+    "ai_coverage": None,
     "ai_error": None,
 }
 
@@ -253,13 +264,18 @@ def execute_analysis(
     filename: str,
     group_by: list[str] | None,
 ) -> AnalysisArtifacts:
-    """Run the frozen business pipeline and generate its report once."""
+    """Run analysis and export together for callers requesting both artifacts."""
 
     pipeline_result = run_pipeline(
         file_bytes,
         filename=filename,
         group_by=group_by,
     )
+    return _prepare_report(pipeline_result)
+
+
+def _prepare_report(pipeline_result: PipelineResult) -> AnalysisArtifacts:
+    """Export an already computed analysis, including failed validation reports."""
     report_data: ReportData | None = None
     try:
         report_data = build_report_data(pipeline_result)
@@ -366,6 +382,7 @@ def _clear_analysis_state() -> None:
 
 def _clear_ai_state() -> None:
     st.session_state.ai_generation = None
+    st.session_state.ai_coverage = None
     st.session_state.ai_error = None
 
 
@@ -385,7 +402,7 @@ def _ai_error_message(code: object) -> str:
 def _run_ai_generation(result: PipelineResult) -> None:
     try:
         provider = DeepSeekInsightProvider()
-        context = build_insight_context(result)
+        context = build_generation_context(result)
         generation = generate_insight_with_metadata(context, provider=provider)
     except (InsightContextError, InsightPromptError, InsightOutputError, InsightProviderError) as error:
         st.session_state.ai_error = _ai_error_message(error.code)
@@ -395,6 +412,11 @@ def _run_ai_generation(result: PipelineResult) -> None:
         st.session_state.ai_error = ui.AI_ERROR_FALLBACK
     else:
         st.session_state.ai_generation = generation
+        scope = context.analysis_scope
+        st.session_state.ai_coverage = (
+            ui.TEXT["ai_coverage"].format(**scope)
+            if "total_metric_group_count" in scope else None
+        )
         st.session_state.ai_error = None
 
 
@@ -462,6 +484,8 @@ def _render_ai_section(result: PipelineResult) -> None:
         else:
             st.warning(ui.TEXT["regeneration_failed"].format(message=error_message))
     if generation is not None:
+        if st.session_state.ai_coverage:
+            st.info(st.session_state.ai_coverage)
         _render_ai_output(generation.output)
         usage = generation.usage
         if usage is not None:
@@ -487,18 +511,6 @@ def _render_error(error: ErrorPresentation) -> None:
             details += ui.TEXT["error_stage"].format(stage=error.stage)
         st.markdown(details)
     st.caption(ui.ERROR_MESSAGES.get(code, ui.ERROR_FALLBACK) if valid_code else ui.ERROR_FALLBACK)
-
-
-def _validation_issues_dataframe(
-    result: PipelineResult,
-    report_data: ReportData | None,
-) -> pd.DataFrame:
-    if report_data is not None:
-        return report_data.validation_issues.copy(deep=True)
-    return pd.DataFrame.from_records(
-        [issue.to_dict() for issue in result.validation.report.issues],
-        columns=("level", "code", "row", "field", "message"),
-    )
 
 
 def _table_column_config(columns: object, table_kind: str) -> dict[str, Any]:
@@ -589,10 +601,7 @@ def _render_table(frame: pd.DataFrame, table_kind: str, *, height: int) -> None:
     )
 
 
-def _render_validation(
-    result: PipelineResult,
-    report_data: ReportData | None,
-) -> None:
+def _render_validation(result: PipelineResult) -> None:
     report = result.validation.report
     st.subheader(ui.TEXT['validation'])
     row_columns = st.columns(4)
@@ -629,7 +638,7 @@ def _render_validation(
         if not report.errors and not report.warnings:
             st.success(ui.TEXT['validation_clean'])
 
-    issues = _validation_issues_dataframe(result, report_data)
+    issues = validation_issues_dataframe(result.validation)
     if not issues.empty:
         _render_table(
             issues, "validation",
@@ -671,33 +680,29 @@ def _render_diagnostics(result: PipelineResult) -> None:
     )
 
 
-def _render_download() -> None:
+def _render_download(result: PipelineResult) -> None:
     st.subheader(ui.TEXT['excel'])
-    report_error = st.session_state.report_error
-    if report_error is not None:
-        _render_error(report_error)
+    action = st.empty()
+    if st.session_state.excel_bytes is None and action.button(
+        ui.TEXT["prepare_excel"], key="prepare_excel_report",
+    ):
+        with st.spinner(ui.TEXT["preparing_excel"]):
+            artifacts = _prepare_report(result)
+        st.session_state.excel_bytes = artifacts.excel_bytes
+        st.session_state.report_error = artifacts.report_error
+    if st.session_state.report_error is not None:
+        _render_error(st.session_state.report_error)
+    if st.session_state.excel_bytes is None:
         return
-    excel_bytes = st.session_state.excel_bytes
-    if excel_bytes is None:
-        st.info(ui.TEXT['no_excel'])
-        return
-    st.download_button(
+    action.download_button(
         ui.TEXT['download_excel'],
-        data=excel_bytes,
+        data=st.session_state.excel_bytes,
         file_name=st.session_state.download_filename,
         mime=DOWNLOAD_MIME,
         key="download_excel_report",
         type="primary",
+        on_click="ignore",
     )
-
-
-def _store_artifacts(artifacts: AnalysisArtifacts, filename: str) -> None:
-    st.session_state.pipeline_result = artifacts.pipeline_result
-    st.session_state.report_data = artifacts.report_data
-    st.session_state.excel_bytes = artifacts.excel_bytes
-    st.session_state.report_error = artifacts.report_error
-    st.session_state.analysis_error = None
-    st.session_state.download_filename = build_download_filename(filename)
 
 
 def main() -> None:
@@ -756,13 +761,14 @@ def main() -> None:
         st.session_state.analysis_signature = current_signature
         with st.spinner(ui.TEXT['analyzing']):
             try:
-                artifacts = execute_analysis(
+                result = run_pipeline(
                     file_bytes,
                     filename=uploaded_file.name,
                     group_by=group_by,
                 )
-                _store_artifacts(artifacts, uploaded_file.name)
-                if artifacts.pipeline_result.status is not PipelineStatus.SUCCESS:
+                st.session_state.pipeline_result = result
+                st.session_state.download_filename = build_download_filename(uploaded_file.name)
+                if result.status is not PipelineStatus.SUCCESS:
                     _clear_ai_state()
             except (
                 DataLoadError,
@@ -788,10 +794,10 @@ def main() -> None:
         st.info(ui.TEXT['ready'])
         return
 
-    _render_validation(result, st.session_state.report_data)
+    _render_validation(result)
     _render_metrics(result, group_label)
     _render_diagnostics(result)
-    _render_download()
+    _render_download(result)
     _render_ai_section(result)
 
 
