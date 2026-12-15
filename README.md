@@ -56,4 +56,4 @@ $env:DEEPSEEK_API_KEY = [System.Net.NetworkCredential]::new('', (Read-Host 'Deep
 .\.venv\Scripts\python.exe -m pytest -q
 ```
 
-完整离线测试包含历史 Prompt v1 的本地 Token 计数。演示应用只使用 DeepSeek 响应附带的用量。
+测试使用离线模拟响应，无需配置 DeepSeek 密钥。
