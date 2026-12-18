@@ -4,7 +4,7 @@ from zipfile import ZipFile
 import pandas as pd
 import pytest
 
-from src.loader import DataLoadError, load_csv, load_excel, load_file
+from src.loader import DataLoadError, excel_sheet_names, load_csv, load_excel, load_file
 
 
 def test_load_csv_preserves_raw_text_and_leading_zero_sku() -> None:
@@ -97,7 +97,7 @@ def test_load_xlsx() -> None:
     ]
 
 
-def test_load_xlsx_uses_first_non_empty_sheet() -> None:
+def test_load_xlsx_requires_a_choice_when_more_than_one_sheet_has_data() -> None:
     buffer = BytesIO()
     with pd.ExcelWriter(buffer, engine="openpyxl") as writer:
         pd.DataFrame(columns=["unused"]).to_excel(
@@ -110,9 +110,15 @@ def test_load_xlsx_uses_first_non_empty_sheet() -> None:
             writer, sheet_name="Later", index=False
         )
 
-    dataframe = load_excel(buffer.getvalue())
-
-    assert dataframe["sku"].tolist() == ["SKU-1"]
+    assert excel_sheet_names(buffer.getvalue()) == ["Data", "Later"]
+    with pytest.raises(DataLoadError) as error:
+        load_excel(buffer.getvalue())
+    assert error.value.code == "SHEET_SELECTION_REQUIRED"
+    assert load_excel(buffer.getvalue(), sheet_name="Data")["sku"].tolist() == ["SKU-1"]
+    assert load_excel(buffer.getvalue(), sheet_name="Later")["sku"].tolist() == ["SKU-2"]
+    with pytest.raises(DataLoadError) as missing:
+        load_excel(buffer.getvalue(), sheet_name="unknown")
+    assert missing.value.code == "INVALID_SHEET"
 
 
 def test_load_file_dispatches_using_case_insensitive_extension() -> None:

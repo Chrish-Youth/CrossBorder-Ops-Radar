@@ -5,6 +5,7 @@ from __future__ import annotations
 from copy import deepcopy
 from dataclasses import dataclass, replace
 import json
+import re
 from math import isfinite
 from typing import Any, Callable
 
@@ -20,6 +21,7 @@ from src.insights import (
     ranked_insight_groups,
 )
 from src.pipeline import PipelineResult
+from src.overview import signal_fact
 
 INSIGHT_PROMPT_VERSION = "2"
 INSIGHT_OUTPUT_VERSION = "2"
@@ -149,8 +151,12 @@ evidence codes, technical identifiers, metric acronyms, numbers, currencies,
 Provider/model identifiers, and source scope values unchanged; do not translate
 those contract or source values.
 
-When analysis_scope.overall is present, use it for whole-period totals. State
-the detail coverage in the summary and never generalize from the selected groups.
+The application supplies the factual summary, observations and limitations.
+Use the literal placeholder "系统生成" in executive_summary and observation,
+and return [] for overall_limitations. Only write cautious possible_explanations
+and recommended_checks. Do not include numbers, trends or claims of proven
+causation in either field. Begin checks with 核查, 检查, 查看 or 对比.
+analysis_scope.period covers valid days. Do not infer changes over time.
 
 roas is the legacy field for total sales / ad_spend (MER). Only ad_roas uses
 ad-attributed sales (ad_sales). If it is absent or null, attribution is unknown.
@@ -333,18 +339,18 @@ invent issues when diagnostic_signals is empty.
 Return exactly this JSON shape and no unknown fields:
 {{
   "version": "2",
-  "executive_summary": "non-empty string",
+  "executive_summary": "系统生成",
   "priority_insights": [
     {{
       "scope": {{"exact_context_dimension": "exact_context_value"}},
-      "observation": "non-empty fact-based string",
+      "observation": "系统生成",
       "evidence_codes": ["code from the same scope"],
       "possible_explanations": ["cautiously worded hypothesis"],
       "recommended_checks": ["investigation step"],
       "confidence": "low | medium | high"
     }}
   ],
-  "overall_limitations": ["additional limitation supported by missing context"]
+  "overall_limitations": []
 }}
 
 Use {{}} as the scope for Overall. Scope must be an exact full group match; a
@@ -454,13 +460,17 @@ def build_generation_context(result: PipelineResult) -> InsightContext:
     overview = build_overview_context(result)
     empty = build_insight_prompt(overview)
     remaining = MAX_PROMPT_BYTES - _prompt_size(empty.system_prompt, empty.user_prompt)
+    minimum_metric_bytes = 0
     metrics: list[dict[str, Any]] = []
     signals: list[dict[str, Any]] = []
     for metric, group_signals in ranked_insight_groups(result):
         if len(metrics) >= MAX_INSIGHT_METRIC_RECORDS:
             break
-        if len(signals) + len(group_signals) > MAX_INSIGHT_DIAGNOSTIC_SIGNALS:
+        # Alert groups sort first. Do not send healthy examples in place of omitted alerts.
+        if not group_signals and len(signals) < overview.analysis_scope["total_diagnostic_signal_count"]:
             break
+        if len(signals) + len(group_signals) > MAX_INSIGHT_DIAGNOSTIC_SIGNALS:
+            continue
         # Account for compact JSON list separators and the two zero counts
         # already present in the empty prompt. Use the same escaping as the SDK input.
         metric_count = len(metrics) + 1
@@ -470,7 +480,12 @@ def build_generation_context(result: PipelineResult) -> InsightContext:
         if group_signals:
             added += len(_prompt_json(group_signals).encode("utf-8")) - 2 + int(bool(signals))
         if added + count_growth > remaining:
-            if metrics:
+            # Groups share one metric schema. Even a record of single-digit values
+            # cannot fit once this lower bound exceeds the remaining byte budget.
+            if not minimum_metric_bytes:
+                minimum = {key: dict.fromkeys(fields, 0) for key, fields in metric.items()}
+                minimum_metric_bytes = len(_prompt_json(minimum).encode("utf-8"))
+            if minimum_metric_bytes > remaining:
                 break
             continue
         metrics.append(metric)
@@ -487,6 +502,55 @@ def build_generation_context(result: PipelineResult) -> InsightContext:
         metric_records=tuple(metrics),
         diagnostic_signals=tuple(signals),
     )
+
+
+def ground_insight(output: InsightOutput, context: InsightContext) -> InsightOutput:
+    """Build the published facts from the exact groups and signals sent for interpretation."""
+    scope = context.analysis_scope
+    if "period" in scope and "overall" in scope:
+        period = scope["period"]
+        totals = scope["overall"]["base_measures"]
+        summary = (
+            f"{period['start']} 至 {period['end']}，覆盖 {period['observed_days']} 天。"
+            f"销售额 USD {totals['sales']:,.2f}，广告花费 USD {totals['ad_spend']:,.2f}。"
+            f"{period['sku_count']:,} 个 SKU 中有 {period['affected_skus']:,} 个触发全周期诊断。"
+        )
+    else:
+        count = len(context.diagnostic_signals)
+        summary = f"本次提供了 {count} 条诊断信号。" if count else "未提供诊断信号。"
+    measures = {_scope_key(record["group"]): record["base_measures"] for record in context.metric_records}
+    grounded = []
+    for item in output.priority_insights:
+        key = _scope_key(item.scope)
+        facts = [
+            signal_fact(signal, measures[key]) for signal in context.diagnostic_signals
+            if signal["group"] == item.scope and signal["code"] in item.evidence_codes
+        ]
+        observation = "。".join(facts)
+        if len(observation) > MAX_OBSERVATION_CHARS:
+            observation = f"本组关联 {len(facts)} 条诊断信号，完整站点和数值见诊断明细。"
+        grounded.append(replace(
+            item, observation=observation,
+            possible_explanations=tuple(
+                text for text in item.possible_explanations
+                if re.search("可能|或许|有待核实", text) and not _UNSUPPORTED_CLAIM.search(text)
+            ),
+            recommended_checks=tuple(
+                text for text in item.recommended_checks
+                if text.strip().startswith(("核查", "检查", "查看", "对比", "核对", "确认", "排查"))
+                and not _UNSUPPORTED_CLAIM.search(text)
+            ),
+        ))
+    result = replace(output, executive_summary=summary, priority_insights=tuple(grounded), overall_limitations=())
+    if _canonical_json_size(result.to_dict()) > MAX_INSIGHT_OUTPUT_BYTES:
+        raise InsightOutputError(OUTPUT_TOO_LARGE, "核对后的洞察内容超出输出长度上限。")
+    return result
+
+
+_UNSUPPORTED_CLAIM = re.compile(
+    r"\d|[%％$￥]|百分之|[零一二三四五六七八九十百千万亿两]+(?:元|美元|单|笔|件|倍|个百分点)"
+    r"|已证实|已确认|确定是|必然|肯定|根本原因|同比|环比|增长|下降|上涨|下跌"
+)
 
 
 def _check_exact_fields(

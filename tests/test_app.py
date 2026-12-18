@@ -520,6 +520,8 @@ def test_sample_success_ui_shows_validation_metrics_diagnostics_and_download() -
     assert list(at.exception) == []
     assert [heading.value for heading in at.subheader] == [
         '上传与配置',
+        '经营概览',
+        '优先处理事项',
         '数据校验',
         '运营指标',
         '诊断信号',
@@ -527,6 +529,11 @@ def test_sample_success_ui_shows_validation_metrics_diagnostics_and_download() -
         'AI 洞察',
     ]
     assert [(metric.label, metric.value) for metric in at.metric] == [
+        ('销售额', "$6,368.22"),
+        ('广告花费', "$1,675.00"),
+        ('综合投产比', "3.80x"),
+        ('期间退款订单比', "16.67%"),
+        ('异常 SKU', "7"),
         ('原始行数', "23"),
         ('有效行数', "14"),
         ('排除行数', "9"),
@@ -561,6 +568,88 @@ def test_xlsx_upload_runs_through_pipeline_without_ui_format_sniffing() -> None:
     assert at.session_state["pipeline_result"].metrics["sku"].tolist() == [
         "SKU-A"
     ]
+
+
+def test_workbook_choice_is_required_and_switch_invalidates_cached_analysis(monkeypatch):
+    from src import deepseek_provider
+    from src.insight_provider import MockInsightProvider
+
+    provider = MockInsightProvider(json.dumps({
+        "version": "2", "executive_summary": "系统生成", "priority_insights": [], "overall_limitations": [],
+    }))
+    monkeypatch.setattr(deepseek_provider, "DeepSeekInsightProvider", lambda: provider)
+    content = BytesIO()
+    with pd.ExcelWriter(content, engine="openpyxl") as writer:
+        pd.DataFrame(columns=REQUIRED_COLUMNS).to_excel(writer, sheet_name="Empty", index=False)
+        for name, sales in [("EU", 150), ("US", 600)]:
+            pd.DataFrame([make_row(sales=sales)]).to_excel(writer, sheet_name=name, index=False)
+    at = app_test()
+    at.file_uploader("operations_data_upload").upload("sites.xlsx", content.getvalue(),
+        "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet").run()
+    assert not at.exception and at.button("run_analysis").disabled
+    assert at.selectbox("worksheet").options == ["EU", "US"]
+    at.selectbox("worksheet").select("EU").run()
+    at.button("run_analysis").click().run()
+    assert at.metric[0].value == "$150.00"
+    signature = at.session_state["analysis_signature"]
+    prepare_excel(at)
+    assert workbook_summary_values(workbook_from_session(at))[("Analysis", "Worksheet")] == "EU"
+    at.button("generate_ai_insights").click().run()
+    assert provider.call_count == 1 and at.session_state["ai_generation"] is not None
+    at.selectbox("worksheet").select("US").run()
+    assert not at.exception and not at.download_button and not at.metric
+    for key in ("pipeline_result", "ai_generation", "excel_bytes"):
+        assert at.session_state[key] is None
+    at.button("run_analysis").click().run()
+    assert at.metric[0].value == "$600.00"
+    assert at.session_state["analysis_signature"] != signature
+    prepare_excel(at)
+    summary = workbook_summary_values(workbook_from_session(at))
+    assert summary[("Analysis", "Worksheet")] == "US" and summary[("Overall", "sales")] == 600
+    assert provider.call_count == 1
+
+
+def test_overview_keeps_period_sku_counts_and_issue_priority_across_grains():
+    path = PROJECT_ROOT / "data/demo/interview_success.xlsx"
+    at = upload_and_run(path.name, path.read_bytes(), group_label="Overall",
+        mime_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
+    assert not at.exception
+    assert [m.value for m in at.metric[:5]] == ["$35,592.98", "$4,619.00", "7.71x", "6.16%", "5"]
+    assert "Demo Success" in at.text[0].value
+    assert any("2026-08-17 至 2026-08-23" in item.value and "7/7 天" in item.value for item in at.caption)
+    assert len(at.table[0].value) == 5
+    prepare_excel(at)
+    workbook = workbook_from_session(at)
+    summary = workbook_summary_values(workbook)
+    assert summary[("Analysis", "sku_signals")] == 9
+    assert summary[("Analysis", "affected_skus")] == 5
+    assert summary[("Analysis", "Detail grain")] == "Overall"
+    assert summary[("Analysis", "Worksheet")] == "Demo Success"
+    assert summary[("Overall", "roas")] == pytest.approx(35592.98 / 4619)
+    assert summary[("Diagnostics", "Diagnostic Issues")] == len(at.session_state["pipeline_result"].diagnostics)
+    tasks = [v for (section, _), v in summary.items() if section == "SKU priorities"]
+    assert len(tasks) == 5 and "29 笔退款" in tasks[1] and "19.00 个百分点" in tasks[1]
+    assert "SPEND_WITHOUT_ORDERS" in tasks[2] and "LOW_CVR" in tasks[2]
+    cells = {(s.value, k.value): v for s, k, v in list(workbook["Summary"].rows)[1:]}
+    assert cells["Analysis", "day_coverage"].number_format == report_module.PERCENTAGE_FORMAT
+    assert cells["Overall", "sales"].number_format == report_module.USD_FORMAT
+
+
+def test_weekly_changes_and_undefined_baselines_in_app_and_workbook() -> None:
+    content = csv_content(*[make_row(
+        date=f"2026-08-{i:02d}", sales=10 if i <= 7 else 15,
+        ad_spend=0 if i <= 7 else 5, orders=10 if i <= 7 else 15,
+    ) for i in range(1, 15)])
+    at = upload_and_run("weekly.csv", content)
+    assert not at.exception
+    assert at.table[0].value["变化"].tolist()[:4] == ["+50.00%", "—", "—", "+5.00 个百分点"]
+    prepare_excel(at)
+    values = workbook_summary_values(workbook_from_session(at))
+    assert values["Previous 7 days", "sales"] == 70
+    assert values["Latest 7 days", "sales"] == 105
+    assert values["Change (%)", "sales"] == 0.5
+    assert values["Change (%)", "roas"] is None
+    assert values["Change (pp)", "cvr"] == pytest.approx(5)
 
 
 def test_empty_analysis_has_no_ai_or_clean_diagnosis_and_exports_issues() -> None:

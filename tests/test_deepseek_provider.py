@@ -1064,7 +1064,9 @@ def test_fake_sdk_sample_e2e_reaches_strict_parser_and_output_validator(
     assert len(sample_context.metric_records) == 12
     assert len(sample_context.diagnostic_signals) == 11
     assert isinstance(output, InsightOutput)
-    assert output.to_dict() == payload
+    assert "销售额 USD 6,368.22" in output.executive_summary
+    assert output.priority_insights[0].observation == "10,000 次曝光，CTR 0.50%，阈值 1.00%"
+    assert output.priority_insights[0].recommended_checks == ("核查相关输入。",)
     assert output.priority_insights[0].scope == {"sku": "SKU-LOW-CTR"}
     assert output.priority_insights[0].evidence_codes == (
         "HIGH_IMPRESSIONS_LOW_CTR",

@@ -12,6 +12,7 @@ import pandas as pd
 from src.diagnostics import diagnose_metrics
 from src.loader import FileSource, load_file
 from src.metrics import calculate_metrics
+from src.overview import Overview, build_overview
 from src.validator import ValidationResult, validate_dataframe
 
 INVALID_STAGE_RESULT = "INVALID_STAGE_RESULT"
@@ -45,6 +46,8 @@ class PipelineResult:
     validation: ValidationResult
     metrics: pd.DataFrame | None
     diagnostics: pd.DataFrame | None
+    overview: Overview | None = None
+    source_sheet: str | None = None
 
 
 def _assert_stage_result(
@@ -73,6 +76,7 @@ def run_pipeline(
     *,
     filename: str | None = None,
     group_by: str | Sequence[str] | None = None,
+    sheet_name: str | None = None,
 ) -> PipelineResult:
     """Run Loader, Validator, Metrics, and Diagnostics in contract order.
 
@@ -81,7 +85,8 @@ def run_pipeline(
     is represented as a ``PipelineResult``.
     """
 
-    raw_data = load_file(source, filename=filename)
+    raw_data = load_file(source, filename=filename, sheet_name=sheet_name)
+    source_sheet = raw_data.attrs.get("source_sheet")
     validation = _assert_stage_result(
         validate_dataframe(raw_data),
         ValidationResult,
@@ -95,6 +100,7 @@ def run_pipeline(
             validation=validation,
             metrics=None,
             diagnostics=None,
+            source_sheet=source_sheet,
         )
 
     metrics = _assert_stage_result(
@@ -114,4 +120,6 @@ def run_pipeline(
         validation=validation,
         metrics=metrics,
         diagnostics=diagnostics,
+        overview=build_overview(validation, metrics, diagnostics) if validation.report.valid_rows else None,
+        source_sheet=source_sheet,
     )

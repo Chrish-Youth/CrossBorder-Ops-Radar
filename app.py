@@ -26,18 +26,17 @@ from src.insight_prompt import (
 )
 from src.insight_provider import InsightProviderError, generate_insight_with_metadata
 from src.insights import InsightContextError
-from src.loader import DataLoadError
+from src.loader import DataLoadError, excel_sheet_names
 from src.metrics import MetricsCalculationError
+from src.overview import Overview, PERCENTAGE_COLUMNS, WEEKLY_METRICS, format_ratio
 from src.pipeline import PipelineError, PipelineResult, PipelineStatus, run_pipeline
 from src.report import (
     COUNT_COLUMNS,
-    PERCENTAGE_COLUMNS,
     USD_COLUMNS,
     ReportData,
     ReportError,
     build_report_data,
     generate_excel_report,
-    ratio_decimals,
     validation_issues_dataframe,
 )
 
@@ -167,8 +166,9 @@ def build_analysis_signature(
     file_bytes: bytes,
     filename: str,
     group_by: list[str] | None,
+    sheet_name: str | None = None,
 ) -> str:
-    """Build a deterministic signature for the active upload and grain."""
+    """Bind cached results to the upload, worksheet and grain."""
 
     digest = hashlib.sha256()
     digest.update(file_bytes)
@@ -180,6 +180,9 @@ def build_analysis_signature(
             "utf-8"
         )
     )
+    if sheet_name is not None:
+        digest.update(b"\x00")
+        digest.update(sheet_name.encode("utf-8"))
     return digest.hexdigest()
 
 
@@ -257,6 +260,7 @@ def execute_analysis(
     *,
     filename: str,
     group_by: list[str] | None,
+    sheet_name: str | None = None,
 ) -> AnalysisArtifacts:
     """Run analysis and export together for callers requesting both artifacts."""
 
@@ -264,6 +268,7 @@ def execute_analysis(
         file_bytes,
         filename=filename,
         group_by=group_by,
+        sheet_name=sheet_name,
     )
     return _prepare_report(pipeline_result)
 
@@ -309,9 +314,7 @@ def _format_metric_value(metric: str, value: Any) -> str:
     if _is_missing(value):
         return "—"
     if metric in PERCENTAGE_COLUMNS or metric in ("roas", "ad_roas"):
-        number = float(value)
-        places = ratio_decimals(metric, number)
-        return f"{number:.{places}%}" if metric in PERCENTAGE_COLUMNS else f"{number:.{places}f}x"
+        return format_ratio(metric, float(value))
     if metric in USD_COLUMNS:
         return f"${float(value):,.2f}"
     if metric in COUNT_COLUMNS:
@@ -435,7 +438,7 @@ def _format_ai_scope(scope: dict[str, Any]) -> str:
 
 def _render_ai_output(output: InsightOutput) -> None:
     st.markdown('#### ' + ui.TEXT['summary'])
-    st.write(output.executive_summary)
+    st.text(output.executive_summary)
 
     st.markdown('#### ' + ui.TEXT['priority'])
     if not output.priority_insights:
@@ -444,7 +447,7 @@ def _render_ai_output(output: InsightOutput) -> None:
         with st.expander(_format_ai_scope(insight.scope)):
             st.caption(ui.TEXT["confidence"].format(value=ui.CONFIDENCE_LABELS[insight.confidence]))
             st.markdown('**' + ui.TEXT['observation'] + "**")
-            st.write(insight.observation)
+            st.text(insight.observation)
             st.markdown('**' + ui.TEXT['evidence_codes'] + "**")
             st.markdown(
                 " · ".join(f"`{code}`" for code in insight.evidence_codes)
@@ -452,11 +455,11 @@ def _render_ai_output(output: InsightOutput) -> None:
             if insight.possible_explanations:
                 st.markdown('**' + ui.TEXT['explanations'] + "**")
                 for explanation in insight.possible_explanations:
-                    st.markdown(f"- {explanation}")
+                    st.text(f"• {explanation}")
             if insight.recommended_checks:
                 st.markdown('**' + ui.TEXT['checks'] + "**")
                 for check in insight.recommended_checks:
-                    st.markdown(f"- {check}")
+                    st.text(f"• {check}")
 
     if output.overall_limitations:
         st.markdown('#### ' + ui.TEXT['limitations'])
@@ -604,6 +607,58 @@ def _render_table(frame: pd.DataFrame, table_kind: str, *, height: int) -> None:
     )
 
 
+def _render_overview(overview: Overview) -> None:
+    period, totals = overview.period, overview.totals
+    st.subheader("经营概览")
+    st.caption(
+        f"{period['start']} 至 {period['end']} · 有效日期 {period['observed_days']}/{period['calendar_days']} 天"
+        f"（{period['day_coverage']:.1%}） · 有效行 {period['valid_row_rate']:.1%}"
+        f" · 共 {period['sku_count']:,} 个 SKU"
+    )
+    indicators = [("销售额", "sales"), ("广告花费", "ad_spend"), ("综合投产比", "roas")]
+    if "ad_roas" in totals:
+        indicators.append(("广告 ROAS", "ad_roas"))
+    indicators.append(("期间退款订单比", "refund_rate"))
+    columns = st.columns(len(indicators) + 1)
+    for col, (label, key) in zip(columns, indicators):
+        col.metric(label, _format_metric_value(key, totals[key]))
+    columns[-1].metric("异常 SKU", f"{period['affected_skus']:,}")
+    st.caption("概览按所有有效行计算。日期覆盖率按首末有效日之间有记录的天数计算，不代表每个 SKU 均有记录。")
+    weekly = overview.weekly
+    if "reason" in weekly:
+        st.caption(weekly["reason"])
+    else:
+        with st.expander("周环比 · 最近 7 天与前 7 天"):
+            rows = []
+            for key in WEEKLY_METRICS:
+                before, after, change = weekly[key]
+                delta = "—"
+                if change is not None:
+                    delta = f"{change:+.2f} 个百分点" if key in PERCENTAGE_COLUMNS else f"{change:+.2%}"
+                rows.append({
+                    "指标": ui.FIELD_LABELS[key], weekly["previous"]: _format_metric_value(key, before),
+                    weekly["current"]: _format_metric_value(key, after), "变化": delta,
+                })
+            st.table(pd.DataFrame(rows).set_index("指标"))
+            st.caption("以最新有效日为截止日。缺少分母或上期基数为零时，无法计算的变化显示为 —。")
+
+    st.subheader("优先处理事项")
+    tasks = overview.priorities
+    if not tasks:
+        st.caption("按全周期 SKU 分析，未触发演示阈值。")
+        return
+    st.caption(
+        f"全周期按 SKU 归并 · {period['sku_signals']:,} 条信号归为 {len(tasks):,} 项"
+        " · 同级按广告花费、销售额降序。断货按站点列出。下方明细按所选维度计算。"
+    )
+    st.table(pd.DataFrame([{
+        "优先级": task["priority"], "SKU": task["sku"], "主要问题": task["issue"],
+        "信号数": len(task["codes"]), "数据事实": task["fact"], "建议核查": task["check"],
+    } for task in tasks[:10]], index=range(1, min(10, len(tasks)) + 1)))
+    if len(tasks) > 10:
+        st.caption("页面展示前 10 项，完整清单可在 Excel 的 Summary 工作表中查看。")
+
+
 def _render_validation(result: PipelineResult) -> None:
     report = result.validation.report
     st.subheader(ui.TEXT['validation'])
@@ -633,8 +688,6 @@ def _render_validation(result: PipelineResult) -> None:
         st.caption(ui.TEXT["verified_usd" if "currency" in result.validation.clean_data else "assumed_usd"])
         if result.status is PipelineStatus.NO_VALID_ROWS:
             st.warning(ui.TEXT["no_valid_rows"])
-        elif report.excluded_rows:
-            st.caption(ui.TEXT["coverage"].format(ratio=report.valid_rows / report.total_rows))
         if report.errors:
             st.error(
                 ui.TEXT["validation_errors"].format(count=len(report.errors))
@@ -718,6 +771,24 @@ def _render_download(result: PipelineResult) -> None:
     )
 
 
+def _select_worksheet(content: bytes, filename: str) -> str | None:
+    # Retain names in this upload's session, never a workbook or a cross-user cache.
+    upload = build_analysis_signature(content, filename, None)
+    if st.session_state.get("workbook_id") != upload:
+        names = excel_sheet_names(content)
+        st.session_state.workbook_id = upload
+        st.session_state.worksheet_names = names
+        st.session_state.pop("worksheet", None)
+    names = st.session_state.worksheet_names
+    if len(names) == 1:
+        st.text(f"本次读取的工作表 · {names[0]}")
+        return names[0]
+    return st.selectbox(
+        f"工作表（共 {len(names)} 张含数据的表，仅分析所选表）",
+        names, index=None, placeholder="请选择工作表", key="worksheet",
+    )
+
+
 def main() -> None:
     """Render the single-page Streamlit application."""
 
@@ -753,22 +824,38 @@ def main() -> None:
     group_by = resolve_group_by(group_label)
 
     file_bytes: bytes | None = None
+    sheet_name = None
+    sheet_error = None
+    needs_selection = False
     current_signature: str | None = None
     if uploaded_file is not None:
         file_bytes = uploaded_file.getvalue()
+        if uploaded_file.name.lower().endswith(".xlsx"):
+            try:
+                sheet_name = _select_worksheet(file_bytes, uploaded_file.name)
+                needs_selection = sheet_name is None
+            except DataLoadError as error:
+                sheet_error = error_presentation(error)
         current_signature = build_analysis_signature(
             file_bytes,
             uploaded_file.name,
             group_by,
+            sheet_name,
         )
     _sync_analysis_signature(current_signature)
 
     run_clicked = st.button(
         ui.TEXT['run'],
         type="primary",
-        disabled=uploaded_file is None,
+        disabled=uploaded_file is None or needs_selection or sheet_error is not None,
         key="run_analysis",
     )
+    if sheet_error is not None:
+        _render_error(sheet_error)
+        return
+    if needs_selection:
+        st.info(ui.ERROR_MESSAGES["SHEET_SELECTION_REQUIRED"])
+        return
     if run_clicked and uploaded_file is not None and file_bytes is not None:
         _clear_analysis_state()
         st.session_state.analysis_signature = current_signature
@@ -778,6 +865,7 @@ def main() -> None:
                     file_bytes,
                     filename=uploaded_file.name,
                     group_by=group_by,
+                    sheet_name=sheet_name,
                 )
                 st.session_state.pipeline_result = result
                 st.session_state.download_filename = build_download_filename(uploaded_file.name)
@@ -807,6 +895,8 @@ def main() -> None:
         st.info(ui.TEXT['ready'])
         return
 
+    if result.overview is not None:
+        _render_overview(result.overview)
     _render_validation(result)
     _render_metrics(result, group_label)
     _render_diagnostics(result)

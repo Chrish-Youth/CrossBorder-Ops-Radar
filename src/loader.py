@@ -142,23 +142,55 @@ def load_csv(source: FileSource) -> pd.DataFrame:
         ) from exc
 
 
-def load_excel(source: FileSource) -> pd.DataFrame:
-    """Load the first non-empty worksheet from an XLSX workbook."""
+def _data_sheets(workbook: pd.ExcelFile) -> list[str]:
+    """Inspect only enough rows to find a header and one data record."""
+    names = []
+    for sheet in workbook.book.worksheets:
+        filled = 0
+        for row in sheet.iter_rows(values_only=True):
+            if any(value is not None and str(value).strip() for value in row):
+                filled += 1
+                if filled == 2:
+                    names.append(sheet.title)
+                    break
+    if not names:
+        raise DataLoadError("EMPTY_FILE", "XLSX 文件中没有可读取的数据行。")
+    return names
+
+
+def excel_sheet_names(source: FileSource) -> list[str]:
+    content = _read_source_bytes(source)
+    _ensure_non_empty(content)
+    try:
+        with pd.ExcelFile(BytesIO(content), engine="openpyxl") as workbook:
+            return _data_sheets(workbook)
+    except DataLoadError:
+        raise
+    except Exception as exc:
+        raise DataLoadError("FILE_READ_ERROR", "无法读取 XLSX 工作表。") from exc
+
+
+def load_excel(source: FileSource, *, sheet_name: str | None = None) -> pd.DataFrame:
+    """Read exactly one worksheet. Require a choice for ambiguous workbooks."""
 
     try:
         content = _read_source_bytes(source)
         _ensure_non_empty(content)
         with pd.ExcelFile(BytesIO(content), engine="openpyxl") as workbook:
-            for sheet_name in workbook.sheet_names:
-                dataframe = pd.read_excel(
-                    workbook,
-                    sheet_name=sheet_name,
-                    header=None,
-                    dtype=object,
-                    keep_default_na=False,
-                )
-                if len(dataframe) > 1:
-                    return _use_original_header(dataframe)
+            if sheet_name is None:
+                names = _data_sheets(workbook)
+                if len(names) > 1:
+                    raise DataLoadError("SHEET_SELECTION_REQUIRED", "存在多张数据表，请选择一张。")
+                sheet_name = names[0]
+            if sheet_name not in workbook.sheet_names:
+                raise DataLoadError("INVALID_SHEET", "所选工作表不存在。")
+            dataframe = pd.read_excel(
+                workbook, sheet_name=sheet_name, header=None, dtype=object, keep_default_na=False,
+            )
+            if len(dataframe) > 1:
+                data = _use_original_header(dataframe)
+                data.attrs["source_sheet"] = sheet_name
+                return data
     except DataLoadError:
         raise
     except Exception as exc:
@@ -169,7 +201,9 @@ def load_excel(source: FileSource) -> pd.DataFrame:
     raise DataLoadError("EMPTY_FILE", "XLSX 文件中没有可读取的数据行。")
 
 
-def load_file(source: FileSource, filename: str | None = None) -> pd.DataFrame:
+def load_file(
+    source: FileSource, filename: str | None = None, *, sheet_name: str | None = None,
+) -> pd.DataFrame:
     """Dispatch a file to the appropriate loader based on its extension."""
 
     resolved_name = filename
@@ -181,9 +215,11 @@ def load_file(source: FileSource, filename: str | None = None) -> pd.DataFrame:
 
     suffix = Path(resolved_name).suffix.lower() if resolved_name else ""
     if suffix == ".csv":
+        if sheet_name is not None:
+            raise DataLoadError("INVALID_SHEET", "CSV 文件没有工作表。")
         return load_csv(source)
     if suffix == ".xlsx":
-        return load_excel(source)
+        return load_excel(source, sheet_name=sheet_name)
 
     displayed_type = suffix or "无扩展名"
     raise DataLoadError(

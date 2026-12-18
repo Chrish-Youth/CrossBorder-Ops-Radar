@@ -660,6 +660,20 @@ def test_generation_selects_whole_groups_and_limits_evidence_to_sent_records(cou
         validate_insight_output(payload, context=context)
 
 
+def test_generation_skips_oversized_group_and_still_includes_later_alerts() -> None:
+    rows = [
+        f"2026-01-01,Amazon,US,{sku},Product,2000,100,0,0,0,{spend},0,10"
+        for sku, spend in [("first", 300), ("x" * 30000, 200), ("last", 100)]
+    ]
+    data = "\n".join([",".join(REQUIRED_COLUMNS), *rows]).encode()
+    context = build_generation_context(run_pipeline(data, filename="budget.csv", group_by="sku"))
+    assert [r["group"]["sku"] for r in context.metric_records] == ["first", "last"]
+    assert len(context.diagnostic_signals) == 8
+    assert context.analysis_scope["overall"]["base_measures"]["ad_spend"] == 600
+    assert context.analysis_scope["period"]["affected_skus"] == 3
+    assert prompt_size(build_insight_prompt(context)) <= MAX_PROMPT_BYTES
+
+
 def test_prompt_limit_is_applied_after_context_builder(
     sample_context: InsightContext,
 ) -> None:

@@ -19,10 +19,10 @@ from src.pipeline import PipelineStatus
 
 ROOT = Path(__file__).resolve().parents[1]
 SAMPLE = ROOT / "data/sample_ecommerce_data.csv"
-SUMMARY = "SKU 运营摘要，保留 English 商品标识。"
+SUMMARY = "销售额 USD 6,368.22，广告花费 USD 1,675.00"
 
 
-def response(summary=SUMMARY):
+def response(summary="错误摘要，销售额为 999 万元。"):
     return json.dumps({
         "version": "2",
         "executive_summary": summary,
@@ -53,7 +53,7 @@ def generate(at):
 
 
 def visible_text(at):
-    elements = (*at.error, *at.warning, *at.info, *at.markdown, *at.caption)
+    elements = (*at.error, *at.warning, *at.info, *at.markdown, *at.caption, *at.text)
     return "\n".join(str(element.value) for element in elements)
 
 
@@ -78,6 +78,7 @@ def test_generate_once_and_passive_reruns_keep_the_result(provider):
     assert provider.call_count == 1
     assert at.button("generate_ai_insights").label == ui.TEXT["regenerate"]
     assert SUMMARY in visible_text(at)
+    assert "错误摘要" not in repr(at.session_state.filtered_state)
     assert "合计 120 Token" in visible_text(at)
 
     at.run()
@@ -110,7 +111,7 @@ def test_large_upload_sends_bounded_detail_once_and_preserves_coverage_on_failur
     provider.error = InsightProviderError(PROVIDER_TIMEOUT, "SENSITIVE")
     generate(at)
     assert coverage in visible_text(at)
-    assert SUMMARY in visible_text(at)
+    assert "80 个 SKU 中有 80 个触发" in visible_text(at)
     at.selectbox("analysis_level").select("Overall").run()
     assert at.session_state["ai_coverage"] is None
 
@@ -130,7 +131,7 @@ def test_timeout_requires_manual_retry_and_usage_is_optional(provider):
     provider.usage = None
     generate(at)
     assert provider.call_count == 2 and not at.error
-    assert SUMMARY in visible_text(at)
+    assert "销售额 USD 35,592.98" in visible_text(at)
     assert "DeepSeek 报告的用量" not in visible_text(at)
 
 
@@ -138,17 +139,19 @@ def test_evidence_and_suggested_checks_are_shown_for_the_matching_sku(provider):
     payload = json.loads(response())
     payload["priority_insights"] = [{
         "scope": {"sku": "SKU-LOW-CVR"},
-        "observation": "观察到转化率偏低。",
+        "observation": "转化率为 95%，已确认是定价问题。",
         "evidence_codes": ["LOW_CVR", "LOW_ROAS"],
-        "possible_explanations": ["可能与归因差异有关。"],
-        "recommended_checks": ["核查落地页一致性。"],
+        "possible_explanations": ["可能与归因差异有关。", "已确认是定价问题。", "可能下降了 90%。"],
+        "recommended_checks": ["核查落地页一致性。", "核查销售额大涨 80% 的原因。"],
         "confidence": "medium",
     }]
     provider.response = json.dumps(payload, ensure_ascii=False)
     at = analyze()
     generate(at)
-    for expected in ("观察到转化率偏低。", "LOW_CVR", "核查落地页一致性。", "置信度：中"):
+    for expected in ("250 次点击，CVR 0.80%", "LOW_CVR", "核查落地页一致性。", "置信度：中", "可能与归因差异有关。"):
         assert expected in visible_text(at)
+    for unsupported in ("95%", "已确认是定价问题", "90%", "大涨 80%"):
+        assert unsupported not in visible_text(at)
 
 
 @pytest.mark.parametrize("prior_success", [False, True])
@@ -171,7 +174,8 @@ def test_invalid_language_does_not_publish_response_or_overwrite_success(provide
 
     provider.response = response("重新生成的摘要。")
     generate(at)
-    assert "重新生成的摘要。" in visible_text(at)
+    assert SUMMARY in visible_text(at)
+    assert "重新生成的摘要。" not in visible_text(at)
     assert ui.AI_REJECTION_MESSAGE not in visible_text(at)
 
 

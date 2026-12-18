@@ -19,13 +19,8 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
-from src.config import (
-    DEMO_HIGH_REFUND_RATE_THRESHOLD,
-    DEMO_LOW_CTR_THRESHOLD,
-    DEMO_LOW_CVR_THRESHOLD,
-    DEMO_LOW_ROAS_THRESHOLD,
-)
 from src.pipeline import PipelineResult, PipelineStatus
+from src.overview import Overview, PERCENTAGE_COLUMNS, WEEKLY_METRICS, ratio_decimals
 from src.validator import ValidationResult
 
 INVALID_REPORT_INPUT = "INVALID_REPORT_INPUT"
@@ -56,19 +51,11 @@ COUNT_COLUMNS: frozenset[str] = frozenset(
 USD_COLUMNS: frozenset[str] = frozenset(
     {"sales", "ad_spend", "ad_sales", "gmv", "aov", "cpc", "cpa"}
 )
-PERCENTAGE_COLUMNS: frozenset[str] = frozenset({"ctr", "cvr", "refund_rate"})
 
 COUNT_FORMAT = "#,##0"
 USD_FORMAT = "$#,##0.00"
 PERCENTAGE_FORMAT = "0.00%"
 ROAS_FORMAT = '0.00"x"'
-_RATIO_THRESHOLDS = {
-    "roas": DEMO_LOW_ROAS_THRESHOLD,
-    "ad_roas": DEMO_LOW_ROAS_THRESHOLD,
-    "ctr": DEMO_LOW_CTR_THRESHOLD,
-    "cvr": DEMO_LOW_CVR_THRESHOLD,
-    "refund_rate": DEMO_HIGH_REFUND_RATE_THRESHOLD,
-}
 DATE_FORMAT = "yyyy-mm-dd"
 VALIDATION_FAILED_MESSAGE = "Not generated because validation failed."
 EXCEL_MAX_CELL_TEXT_LENGTH = 32_767
@@ -180,6 +167,38 @@ def _append_code_counts(
         rows.append({"Section": section, "Item": code, "Value": count})
 
 
+def _overview_rows(overview: Overview) -> list[dict[str, Any]]:
+    rows = []
+
+    def add(section: str, item: str, value: Any) -> None:
+        rows.append({"Section": section, "Item": item, "Value": value})
+
+    add("Analysis", "Detail grain", " + ".join(overview.dimensions) or "Overall")
+    for key, value in overview.period.items():
+        add("Analysis", key, value)
+    add("Analysis", "priority_count", len(overview.priorities))
+    for metric in ("sales", "ad_spend", "roas", "ad_sales", "ad_roas", "orders", "units_sold",
+                   "refunds", "refund_rate", "ctr", "cvr", "aov", "inventory", "inventory_as_of"):
+        if metric in overview.totals:
+            add("Overall", metric, overview.totals[metric])
+
+    weekly = overview.weekly
+    if "reason" in weekly:
+        add("Weekly comparison", "Status", weekly["reason"])
+    else:
+        for key in ("previous", "current"):
+            add("Weekly comparison", key, weekly[key])
+        for metric in WEEKLY_METRICS:
+            previous, current, delta = weekly[metric]
+            add("Previous 7 days", metric, previous)
+            add("Latest 7 days", metric, current)
+            add("Change (pp)" if metric in PERCENTAGE_COLUMNS else "Change (%)", metric, delta)
+    for index, task in enumerate(overview.priorities, 1):
+        add("SKU priorities", f"{index}. [{task['priority']}] {task['sku']}",
+            f"{task['issue']} · {task['fact']}\n建议核查 · {task['check']}\n{', '.join(task['codes'])}")
+    return rows
+
+
 def _summary_dataframe(pipeline_result: PipelineResult) -> pd.DataFrame:
     validation_report = pipeline_result.validation.report
     metrics = pipeline_result.metrics
@@ -196,6 +215,10 @@ def _summary_dataframe(pipeline_result: PipelineResult) -> pd.DataFrame:
         {"Section": "Metrics", "Item": "Metrics Groups", "Value": 0 if metrics is None else len(metrics)},
         {"Section": "Diagnostics", "Item": "Diagnostic Issues", "Value": 0 if diagnostics is None else len(diagnostics)},
     ]
+    if pipeline_result.overview is not None:
+        rows[1:1] = _overview_rows(pipeline_result.overview)
+    if pipeline_result.source_sheet is not None:
+        rows.insert(1, {"Section": "Analysis", "Item": "Worksheet", "Value": pipeline_result.source_sheet})
     if metrics is not None:
         definitions = {
             "Currency": "USD (validated)" if "currency" in pipeline_result.validation.clean_data else "USD (assumed)",
@@ -616,20 +639,8 @@ def _apply_date_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> None:
                 cell.number_format = DATE_FORMAT
 
 
-def ratio_decimals(metric: str, value: float) -> int:
-    """Avoid displaying unequal values as equal to a diagnostic threshold."""
-    threshold = _RATIO_THRESHOLDS.get(metric)
-    if threshold is None or value == threshold:
-        return 2
-    offset = 2 if metric in PERCENTAGE_COLUMNS else 0
-    for places in (2, 4, 6, 8, 10, 12):
-        if round(value, places + offset) != threshold:
-            return places
-    return 14
-
-
 def _format_metric_cell(cell: Cell, metric: str, number_format: str) -> None:
-    if metric in _RATIO_THRESHOLDS and isinstance(cell.value, (int, float)):
+    if isinstance(cell.value, (int, float)) and number_format in (PERCENTAGE_FORMAT, ROAS_FORMAT):
         places = ratio_decimals(metric, cell.value)
         if places > 2:
             number_format = number_format.replace("0.00", "0." + "0" * places)
@@ -686,12 +697,23 @@ def _apply_summary_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> Non
     if "Value" not in dataframe.columns:
         return
     value_column = dataframe.columns.get_loc("Value") + 1
+    section_column = dataframe.columns.get_loc("Section") + 1
+    item_column = dataframe.columns.get_loc("Item") + 1
     for row_index in range(2, worksheet.max_row + 1):
-        value = worksheet.cell(row=row_index, column=value_column).value
-        if isinstance(value, int) and not isinstance(value, bool):
-            worksheet.cell(row=row_index, column=value_column).number_format = (
-                COUNT_FORMAT
-            )
+        cell = worksheet.cell(row=row_index, column=value_column)
+        section = worksheet.cell(row_index, section_column).value
+        item = worksheet.cell(row_index, item_column).value
+        if section in ("Overall", "Previous 7 days", "Latest 7 days"):
+            _format_metric_cell(cell, item, _metric_number_format(item) or "General")
+        elif section == "Change (%)" or item in ("day_coverage", "valid_row_rate"):
+            cell.number_format = PERCENTAGE_FORMAT
+        elif section == "Change (pp)":
+            cell.number_format = '0.00" pp"'
+        elif section == "SKU priorities":
+            worksheet.row_dimensions[row_index].height = 108
+            worksheet.cell(row_index, item_column).alignment = Alignment(wrap_text=True, vertical="top")
+        elif isinstance(cell.value, int) and not isinstance(cell.value, bool):
+            cell.number_format = COUNT_FORMAT
 
 
 def _apply_alignment_and_widths(worksheet: Worksheet) -> None:

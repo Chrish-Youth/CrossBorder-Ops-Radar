@@ -275,6 +275,57 @@ def test_normalized_duplicates_ignore_export_metadata_but_keep_business_conflict
         assert result.validation.clean_data["export_batch"].tolist() == ["one"]
 
 
+def test_overview_separates_independent_issues_and_merges_related_conversion_signals():
+    content = csv_content(
+        make_row(sku="Y", sales=100, ad_spend=200, inventory=0, refunds=3),
+        make_row(sku="Y", country="DE", sales=100, ad_spend=200, inventory=0, refunds=3),
+        make_row(sku="X", orders=0, units_sold=0, sales=0, ad_spend=700),
+        make_row(sku="Z", sales=100, ad_spend=800),
+    )
+    result = run_pipeline(content, filename="ops.csv", group_by="sku")
+    overview = result.overview
+    assert overview.period["affected_skus"] == 3
+    assert overview.period["sku_signals"] == len(result.diagnostics) == 9
+    tasks = overview.priorities
+    assert [t["priority"] for t in tasks] == ["高"] * 4 + ["中"] * 2
+    assert tasks[0]["sku"] == "X" and len(tasks[0]["codes"]) == 4
+    assert tasks[0]["issue"] == "广告消耗无订单"
+    assert tasks[4]["sku"] == "Z"
+    assert len([t for t in tasks if t["sku"] == "Y"]) == 4
+    sites = [t["fact"] for t in tasks if t["codes"] == (OUT_OF_STOCK,)]
+    assert "DE / Y" in sites[0] and "US / Y" in sites[1]
+    assert Counter(code for t in tasks for code in t["codes"]) == Counter(result.diagnostics["code"])
+    overall = run_pipeline(content, filename="ops.csv")
+    assert overall.overview.priorities == tasks
+    assert overall.overview.period == overview.period
+
+
+def test_overview_weekly_windows_are_complete_and_ratios_use_period_totals():
+    rows = [make_row(
+        date=f"2026-08-{i:02d}", sales=10 if i <= 7 else 15,
+        ad_spend=0 if i <= 7 else 5, orders=10 if i <= 7 else 15,
+        refunds=0 if i <= 7 else 3,
+    ) for i in range(1, 15)]
+    overview = run_pipeline(csv_content(*rows), filename="weeks.csv", group_by="sku").overview
+    weekly = overview.weekly
+    assert weekly["previous"] == "2026-08-01 – 2026-08-07"
+    assert weekly["current"] == "2026-08-08 – 2026-08-14"
+    assert weekly["sales"] == (70, 105, 0.5)
+    assert weekly["ad_spend"] == (0, 35, None)
+    assert pd.isna(weekly["roas"][0]) and weekly["roas"][2] is None
+    assert weekly["cvr"][2] == pytest.approx(5)
+    assert weekly["refund_rate"][2] == pytest.approx(20)
+    # A new SKU on just one day leaves file-level day coverage at 100%.
+    missing = run_pipeline(csv_content(*rows, make_row(sku="B", date="2026-08-07")), filename="gaps.csv")
+    assert missing.overview.period["day_coverage"] == 1
+    assert "缺少" in missing.overview.weekly["reason"]
+    rows[4]["sales"] = -1
+    rejected = run_pipeline(csv_content(*rows), filename="bad.csv")
+    assert rejected.overview.period["day_coverage"] == 13 / 14
+    assert rejected.overview.period["valid_row_rate"] == 13 / 14
+    assert "reason" in rejected.overview.weekly
+
+
 def test_execution_order_and_stage_results_are_passed_by_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -293,10 +344,12 @@ def test_execution_order_and_stage_results_are_passed_by_identity(
     def fake_load_file(
         received_source: object,
         filename: str | None = None,
+        *, sheet_name: str | None = None,
     ) -> pd.DataFrame:
         events.append("load")
         assert received_source is source
         assert filename == "upload.csv"
+        assert sheet_name is None
         return raw
 
     def fake_validate(dataframe: pd.DataFrame) -> ValidationResult:
@@ -323,6 +376,12 @@ def test_execution_order_and_stage_results_are_passed_by_identity(
     monkeypatch.setattr(pipeline_module, "validate_dataframe", fake_validate)
     monkeypatch.setattr(pipeline_module, "calculate_metrics", fake_metrics)
     monkeypatch.setattr(pipeline_module, "diagnose_metrics", fake_diagnostics)
+    def fake_overview(validated, groups, signals):
+        events.append("overview")
+        assert validated is validation and groups is metrics and signals is diagnostics
+        return object()
+
+    monkeypatch.setattr(pipeline_module, "build_overview", fake_overview)
 
     result = run_pipeline(
         source,  # type: ignore[arg-type]
@@ -330,7 +389,7 @@ def test_execution_order_and_stage_results_are_passed_by_identity(
         group_by=requested_group_by,
     )
 
-    assert events == ["load", "validate", "metrics", "diagnostics"]
+    assert events == ["load", "validate", "metrics", "diagnostics", "overview"]
     assert result.status is PipelineStatus.SUCCESS
     assert result.validation is validation
     assert result.metrics is metrics
@@ -805,6 +864,8 @@ def test_pipeline_result_has_one_source_of_truth_for_stage_data() -> None:
         "validation",
         "metrics",
         "diagnostics",
+        "overview",
+        "source_sheet",
     ]
     assert not hasattr(result, "raw_data")
     assert not hasattr(result, "clean_data")

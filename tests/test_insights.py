@@ -111,7 +111,14 @@ def test_sample_context_scope_and_top_level_contract() -> None:
 
     assert isinstance(context, InsightContext)
     assert context.version == INSIGHT_CONTEXT_VERSION == "1"
+    assert context.analysis_scope["overall"]["base_measures"]["sales"] == 6368.22
     assert context.analysis_scope == {
+        "period": {
+            "start": "2026-08-01", "end": "2026-08-14", "observed_days": 11, "calendar_days": 14,
+            "day_coverage": 11 / 14, "valid_row_rate": 14 / 23,
+            "sku_count": 12, "affected_skus": 7, "sku_signals": 11,
+        },
+        "overall": context.analysis_scope["overall"],
         "group_dimensions": ["sku"],
         "metric_group_count": 12,
         "diagnostic_signal_count": 11,

@@ -215,6 +215,16 @@ def conservative_empty_payload() -> dict[str, object]:
     }
 
 
+def assert_sample_facts(output: InsightOutput, payload: dict) -> None:
+    expected = deepcopy(payload)
+    expected["executive_summary"] = (
+        "2026-08-01 至 2026-08-14，覆盖 11 天。销售额 USD 6,368.22，广告花费 USD 1,675.00。"
+        "12 个 SKU 中有 7 个触发全周期诊断。"
+    )
+    expected["priority_insights"][0]["observation"] = "10,000 次曝光，CTR 0.50%，阈值 1.00%"
+    assert output.to_dict() == expected
+
+
 def test_sample_mock_provider_e2e_and_public_contract(
     sample_context: InsightContext,
 ) -> None:
@@ -229,7 +239,7 @@ def test_sample_mock_provider_e2e_and_public_contract(
     assert len(sample_context.metric_records) == 12
     assert len(sample_context.diagnostic_signals) == 11
     assert isinstance(output, InsightOutput)
-    assert output.to_dict() == payload
+    assert_sample_facts(output, payload)
     assert provider.call_count == 1  # type: ignore[attr-defined]
     assert provider.last_prompt == expected_prompt  # type: ignore[attr-defined]
     assert provider.response == response  # type: ignore[attr-defined]
@@ -288,7 +298,7 @@ def test_metadata_api_returns_validated_output_and_exact_usage(
     result = generate_insight_with_metadata(sample_context, provider=provider)
 
     assert isinstance(result, InsightGenerationResult)
-    assert result.output.to_dict() == payload
+    assert_sample_facts(result.output, payload)
     assert result.usage is usage
     assert provider.call_count == 1
     assert not hasattr(provider, "last_usage")
@@ -543,7 +553,7 @@ def test_valid_json_formatting_and_key_order_are_accepted(
         provider=MockInsightProvider(response),
     )
 
-    assert output.to_dict() == payload
+    assert_sample_facts(output, payload)
 
 
 def test_repeated_generation_is_deterministic_and_provider_state_is_isolated(
@@ -1117,7 +1127,10 @@ def test_raw_and_canonical_size_layers_remain_independent(
         provider=MockInsightProvider(raw_90k_valid),
     )
 
-    assert canonical_size(output.to_dict()) == 50_000
+    validated = validate_insight_output(canonical_50k, context=sample_context)
+    assert canonical_size(validated.to_dict()) == 50_000
+    assert canonical_size(output.to_dict()) <= MAX_INSIGHT_OUTPUT_BYTES
+    assert output.executive_summary != validated.executive_summary
 
     canonical_70k = output_payload_at_size(sample_context, target_bytes=70_000)
     document_70k = raw_json(canonical_70k, separators=(",", ":"))

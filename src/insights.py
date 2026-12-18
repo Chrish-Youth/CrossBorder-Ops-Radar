@@ -23,6 +23,7 @@ from src.metrics import (
     calculate_metrics,
 )
 from src.pipeline import PipelineResult, PipelineStatus
+from src.overview import PROBLEMS
 from src.validator import ValidationResult
 
 INSIGHT_CONTEXT_VERSION = "1"
@@ -369,12 +370,16 @@ def _diagnostic_signal(
 
 def _analysis_scope(result: PipelineResult, dimensions: tuple[str, ...]) -> dict[str, Any]:
     report = result.validation.report
-    return {
+    scope = {
         "group_dimensions": list(dimensions),
         "valid_rows": _validation_count(report.valid_rows, field_name="valid_rows"),
         "excluded_rows": _validation_count(report.excluded_rows, field_name="excluded_rows"),
         "warning_rows": _validation_count(report.warning_rows, field_name="warning_rows"),
     }
+    if result.overview is not None:
+        scope["period"] = dict(result.overview.period)
+        scope["overall"] = _metric_record(pd.DataFrame([result.overview.totals]), 0, ())
+    return scope
 
 
 def build_insight_context(pipeline_result: PipelineResult) -> InsightContext:
@@ -404,12 +409,13 @@ def build_overview_context(result: PipelineResult) -> InsightContext:
     scope["total_diagnostic_signal_count"] = len(diagnostics)
     scope["metric_group_count"] = 0
     scope["diagnostic_signal_count"] = 0
-    try:
-        overall = calculate_metrics(result.validation.clean_data)
-    except MetricsCalculationError as exc:
-        raise _invalid_input("无法计算全量经营汇总。") from exc
-    if not overall.empty:
-        scope["overall"] = _metric_record(overall, 0, ())
+    if "overall" not in scope:
+        try:
+            overall = calculate_metrics(result.validation.clean_data)
+        except MetricsCalculationError as exc:
+            raise _invalid_input("无法计算全量经营汇总。") from exc
+        if not overall.empty:
+            scope["overall"] = _metric_record(overall, 0, ())
     return InsightContext(
         version=INSIGHT_CONTEXT_VERSION,
         analysis_scope=scope,
@@ -437,9 +443,12 @@ def ranked_insight_groups(
     keys = list(metrics[columns].itertuples(index=False, name=None))
     spend = metrics["ad_spend"].tolist()
     sales = metrics["sales"].tolist()
+    codes = diagnostics["code"].tolist()
 
     def priority(i: int) -> tuple:
-        return (keys[i] not in by_group, -spend[i], -sales[i], keys[i])
+        indices = by_group.get(keys[i], ())
+        high = any(PROBLEMS.get(codes[j], ("中",))[0] == "高" for j in indices)
+        return (not high, not indices, -spend[i], -sales[i], keys[i])
 
     for i in sorted(range(len(keys)), key=priority):
         yield _metric_record(metrics, i, dimensions), [

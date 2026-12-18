@@ -13,6 +13,7 @@ from src.insight_prompt import (
     InsightPrompt,
     InsightPromptError,
     build_insight_prompt,
+    ground_insight,
     validate_insight_output,
 )
 from src.insights import InsightContext
@@ -289,7 +290,7 @@ def generate_insight_with_metadata(
 
     payload = _strict_json_loads(raw_response)
     output = validate_insight_output(payload, context=context)
-    return InsightGenerationResult(output=output, usage=generation.usage)
+    return InsightGenerationResult(output=ground_insight(output, context), usage=generation.usage)
 
 
 def generate_insight(
