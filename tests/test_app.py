@@ -90,6 +90,8 @@ def upload_and_run(
 
 
 def prepare_excel(at: AppTest) -> None:
+    if at.radio("report_language").value != "原始字段版":
+        at.radio("report_language").set_value("原始字段版").run()
     assert at.session_state["excel_bytes"] is None
     assert not at.download_button
     at.button("prepare_excel_report").click().run(timeout=20)
@@ -481,7 +483,51 @@ def test_initial_ui_waits_for_upload_and_does_not_run_automatically() -> None:
         '上传 CSV 或 XLSX 文件开始分析。'
     ]
     assert len(at.dataframe) == 0
-    assert len(at.download_button) == 0
+    assert [b.key for b in at.download_button] == ["download_demo"]
+    assert at.session_state["pipeline_result"] is None
+    assert at.session_state["excel_bytes"] is None
+
+
+def test_28_day_demo_runs_offline_and_language_switch_only_clears_workbook():
+    at = app_test()
+    at.button("use_demo").click().run()
+    assert not at.exception
+    result = at.session_state["pipeline_result"]
+    assert result.validation.report.valid_rows == 252 and not result.validation.report.issues
+    assert result.overview.period["calendar_days"] == 28
+    assert result.overview.period["affected_skus"] == 5
+    assert result.overview.weekly["sales"][:2] == (21557.99, 24147.28)
+    assert [m.value for m in at.metric[:6]] == ["$86,066.45", "$12,789.85", "6.73x", "3.91x", "6.48%", "5"]
+    assert [tab.label for tab in at.tabs] == ["经营概览", "数据校验", "运营指标", "诊断信号", "Excel 报表", "AI 洞察"]
+    assert at.radio("report_language").value == "中文报表"
+    at.button("prepare_excel_report").click().run()
+    assert workbook_from_session(at).sheetnames == ["经营概览", "校验明细", "运营指标", "诊断明细"]
+    at.radio("report_language").set_value("原始字段版").run()
+    assert at.session_state["excel_bytes"] is None
+    assert at.session_state["pipeline_result"] is result
+    prepare_excel(at)
+    assert workbook_summary_values(workbook_from_session(at))["Overall", "sales"] == 86066.45
+    at.button("exit_demo").click().run()
+    assert at.session_state["pipeline_result"] is None and at.session_state["excel_bytes"] is None
+    assert at.button("run_analysis").disabled
+
+
+def test_threshold_change_discards_cached_outputs_and_reset_restores_defaults():
+    at = upload_and_run("refund.csv", csv_content(make_row(refunds=2)))
+    assert at.metric[4].value == "1"
+    at.button("prepare_excel_report").click().run()
+    assert at.session_state["excel_bytes"]
+    at.session_state["ai_generation"] = "obsolete"
+    at.number_input("limit_refund_rate").set_value(20.0).run()
+    assert not at.exception
+    assert all(at.session_state[k] is None for k in ("pipeline_result", "excel_bytes", "ai_generation"))
+    at.button("run_analysis").click().run()
+    assert at.metric[4].value == "0"
+    next(b for b in at.button if b.label == "恢复默认阈值").click().run()
+    assert not at.exception and at.number_input("limit_refund_rate").value == 10
+    assert at.session_state["pipeline_result"] is None
+    at.button("run_analysis").click().run()
+    assert at.metric[4].value == "1"
 
 
 def test_uploaded_file_is_ready_but_not_analyzed_until_button_click() -> None:
@@ -519,14 +565,13 @@ def test_sample_success_ui_shows_validation_metrics_diagnostics_and_download() -
 
     assert list(at.exception) == []
     assert [heading.value for heading in at.subheader] == [
-        '上传与配置',
-        '经营概览',
         '优先处理事项',
         '数据校验',
         '运营指标',
         '诊断信号',
         'Excel 报表',
         'AI 洞察',
+        '上传与配置',
     ]
     assert [(metric.label, metric.value) for metric in at.metric] == [
         ('销售额', "$6,368.22"),
@@ -724,9 +769,9 @@ def test_validation_failed_ui_hides_metrics_but_keeps_excel_download() -> None:
     assert at.session_state["pipeline_result"].status is PipelineStatus.VALIDATION_FAILED
     assert '文件校验未通过' in at.error[0].value
     assert [heading.value for heading in at.subheader] == [
-        '上传与配置',
         '数据校验',
         'Excel 报表',
+        '上传与配置',
     ]
     assert len(at.dataframe) == 1
     assert at.dataframe[0].value["code"].tolist() == [
@@ -1201,7 +1246,7 @@ def test_no_diagnostics_ui_uses_explicit_empty_state() -> None:
 
     assert list(at.exception) == []
     assert any(
-        '当前数据未触发演示默认阈值下的诊断信号' in message.value
+        '当前数据未触发本次设定的阈值下的诊断信号' in message.value
         for message in at.info
     )
     assert len(at.dataframe) == 1

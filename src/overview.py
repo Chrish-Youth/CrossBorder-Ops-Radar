@@ -9,10 +9,7 @@ from typing import Any
 import pandas as pd
 
 from src.config import (
-    DEMO_HIGH_REFUND_RATE_THRESHOLD,
-    DEMO_LOW_CTR_THRESHOLD,
-    DEMO_LOW_CVR_THRESHOLD,
-    DEMO_LOW_ROAS_THRESHOLD,
+    DEFAULT_THRESHOLDS, Thresholds,
     CLICKS_WITHOUT_ORDERS, HIGH_IMPRESSIONS_LOW_CTR, HIGH_REFUND_RATE,
     INVENTORY_ENTITY_KEY, LOW_AD_ROAS, LOW_CVR, LOW_ROAS, OUT_OF_STOCK,
     SPEND_WITHOUT_ORDERS,
@@ -24,18 +21,12 @@ from src.validator import ValidationResult
 
 PERCENTAGE_COLUMNS: frozenset[str] = frozenset({"ctr", "cvr", "refund_rate"})
 WEEKLY_METRICS = ("sales", "ad_spend", "roas", "cvr", "refund_rate")
-_RATIO_THRESHOLDS = {
-    "roas": DEMO_LOW_ROAS_THRESHOLD,
-    "ad_roas": DEMO_LOW_ROAS_THRESHOLD,
-    "ctr": DEMO_LOW_CTR_THRESHOLD,
-    "cvr": DEMO_LOW_CVR_THRESHOLD,
-    "refund_rate": DEMO_HIGH_REFUND_RATE_THRESHOLD,
-}
 
 
-def ratio_decimals(metric: str, value: float) -> int:
+def ratio_decimals(metric: str, value: float, threshold: float | None = None) -> int:
     """Avoid displaying unequal values as equal to a diagnostic threshold."""
-    threshold = _RATIO_THRESHOLDS.get(metric)
+    if threshold is None:
+        threshold = getattr(DEFAULT_THRESHOLDS, metric, None)
     if threshold is None or value == threshold:
         return 2
     offset = 2 if metric in PERCENTAGE_COLUMNS else 0
@@ -45,8 +36,8 @@ def ratio_decimals(metric: str, value: float) -> int:
     return 14
 
 
-def format_ratio(metric: str, value: float) -> str:
-    places = ratio_decimals(metric, value)
+def format_ratio(metric: str, value: float, threshold: float | None = None) -> str:
+    places = ratio_decimals(metric, value, threshold)
     return f"{value:.{places}%}" if metric in PERCENTAGE_COLUMNS else f"{value:.{places}f}x"
 
 
@@ -57,6 +48,7 @@ class Overview:
     dimensions: tuple[str, ...]
     weekly: dict[str, Any]
     priorities: list[dict[str, Any]]
+    thresholds: Thresholds
 
 
 def _weekly_comparison(data: pd.DataFrame, end: date, days: int) -> dict[str, Any]:
@@ -101,7 +93,7 @@ PROBLEMS = {
 _CONVERSION = {SPEND_WITHOUT_ORDERS, CLICKS_WITHOUT_ORDERS, LOW_CVR, LOW_AD_ROAS, LOW_ROAS}
 
 
-def signal_fact(signal: dict, measures: dict) -> str:
+def signal_fact(signal: dict, measures: dict, *, include_base: bool = True) -> str:
     """Describe the cited signal using source counts and the rule's actual threshold."""
     code, evidence = signal["code"], signal["evidence"]
     actual, threshold = signal["actual_value"], signal["threshold"]
@@ -112,16 +104,18 @@ def signal_fact(signal: dict, measures: dict) -> str:
         spend = f"花费 ${evidence['ad_spend']:,.2f}，" if code == SPEND_WITHOUT_ORDERS else ""
         return f"{spend}{evidence['clicks']:,} 次点击，关联订单为零"
     metric = signal["metric"]
-    ratios = f"{format_ratio(metric, actual)}，阈值 {format_ratio(metric, threshold)}"
+    ratios = f"{format_ratio(metric, actual, threshold)}，阈值 {format_ratio(metric, threshold)}"
     if code == HIGH_REFUND_RATE:
-        places = ratio_decimals(metric, actual)
+        places = ratio_decimals(metric, actual, threshold)
         return (f"{measures['refunds']:,} 笔退款 / {measures['orders']:,} 笔关联订单，"
                 f"期间退款订单比 {ratios}，高出 {(actual-threshold)*100:.{places}f} 个百分点")
     if code in (LOW_CVR, HIGH_IMPRESSIONS_LOW_CTR):
         field, name = ("clicks", "次点击") if code == LOW_CVR else ("impressions", "次曝光")
-        return f"{evidence[field]:,} {name}，{metric.upper()} {ratios}"
+        base = f"{evidence[field]:,} {name}，" if include_base else ""
+        return f"{base}{metric.upper()} {ratios}"
     label = "广告 ROAS" if code == LOW_AD_ROAS else "MER"
-    return f"花费 ${measures['ad_spend']:,.2f}，{label} {ratios}"
+    spend = f"花费 ${measures['ad_spend']:,.2f}，" if include_base else ""
+    return f"{spend}{label} {ratios}"
 
 
 def _priorities(metrics: pd.DataFrame, diagnostics: pd.DataFrame) -> list[dict[str, Any]]:
@@ -157,7 +151,9 @@ def _priorities(metrics: pd.DataFrame, diagnostics: pd.DataFrame) -> list[dict[s
     return tasks
 
 
-def build_overview(validation: ValidationResult, metrics: pd.DataFrame, diagnostics: pd.DataFrame) -> Overview:
+def build_overview(
+    validation: ValidationResult, metrics: pd.DataFrame, diagnostics: pd.DataFrame, thresholds: Thresholds,
+) -> Overview:
     data = validation.clean_data
     dimensions = tuple(key for key in metrics if key in GROUP_DIMENSIONS)
     overall = calculate_metrics(data) if dimensions else metrics
@@ -175,10 +171,10 @@ def build_overview(validation: ValidationResult, metrics: pd.DataFrame, diagnost
         products, signals = metrics, diagnostics
     else:
         products = calculate_metrics(data, group_by="sku")
-        signals = diagnose_metrics(products, clean_data=data)
+        signals = diagnose_metrics(products, clean_data=data, thresholds=thresholds)
     period["affected_skus"] = signals["sku"].nunique()
     period["sku_signals"] = len(signals)
     return Overview(
         overall.iloc[0].to_dict(), period, dimensions, _weekly_comparison(data, end, days),
-        _priorities(products, signals),
+        _priorities(products, signals), thresholds,
     )

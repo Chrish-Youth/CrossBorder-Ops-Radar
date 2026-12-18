@@ -21,6 +21,7 @@ from src.insights import (
     ranked_insight_groups,
 )
 from src.pipeline import PipelineResult
+from src.config import CLICKS_WITHOUT_ORDERS, LOW_AD_ROAS, LOW_CVR, LOW_ROAS, SPEND_WITHOUT_ORDERS
 from src.overview import signal_fact
 
 INSIGHT_PROMPT_VERSION = "2"
@@ -139,7 +140,7 @@ definitive_reason, severity, provider metadata, or any unknown field.
 """.strip()
 
 _SYSTEM_PROMPT_V2 = f"""
-{_SYSTEM_PROMPT_V1}
+{_SYSTEM_PROMPT_V1.replace("Demo Default Thresholds", "the selected thresholds in analysis_scope.thresholds")}
 
 Write every generated narrative field in Simplified Chinese: executive_summary,
 each priority_insights observation, every possible_explanations item, every
@@ -522,10 +523,24 @@ def ground_insight(output: InsightOutput, context: InsightContext) -> InsightOut
     grounded = []
     for item in output.priority_insights:
         key = _scope_key(item.scope)
-        facts = [
-            signal_fact(signal, measures[key]) for signal in context.diagnostic_signals
-            if signal["group"] == item.scope and signal["code"] in item.evidence_codes
-        ]
+        codes = set(item.evidence_codes)
+        spent_without_orders = SPEND_WITHOUT_ORDERS in codes
+        if spent_without_orders:
+            codes.discard(CLICKS_WITHOUT_ORDERS)
+        facts = []
+        for signal in context.diagnostic_signals:
+            code = signal["code"]
+            if signal["group"] != item.scope or code not in codes:
+                continue
+            repeat = (
+                (code == LOW_CVR and (spent_without_orders or CLICKS_WITHOUT_ORDERS in codes))
+                or (code in (LOW_ROAS, LOW_AD_ROAS) and spent_without_orders)
+            )
+            fact = signal_fact(signal, measures[key], include_base=not repeat)
+            if code in (SPEND_WITHOUT_ORDERS, CLICKS_WITHOUT_ORDERS):
+                facts.insert(0, fact)
+            else:
+                facts.append(fact)
         observation = "。".join(facts)
         if len(observation) > MAX_OBSERVATION_CHARS:
             observation = f"本组关联 {len(facts)} 条诊断信号，完整站点和数值见诊断明细。"

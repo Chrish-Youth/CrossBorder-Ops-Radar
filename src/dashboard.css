@@ -1,0 +1,112 @@
+/* Streamlit keeps its native theme, keyboard focus and compact mobile sidebar. */
+:root {
+    --radar-accent: #096654;
+    --radar-line: rgba(81, 124, 122, .24);
+}
+[data-testid="stMainBlockContainer"] {
+    max-width: 1350px;
+    padding: 3.75rem 3rem 3rem;
+}
+[data-testid="stSidebar"] [data-testid="stSidebarUserContent"] {padding-top: 1.2rem}
+[data-testid="stSidebar"] [data-testid="stVerticalBlock"] {gap: 1.15rem}
+[data-testid="stSidebar"] [data-testid="stText"] {
+    font-size: .88rem;
+    font-family: inherit;
+    white-space: normal;
+}
+h1, h2, h3 {letter-spacing: -.025em; text-wrap: balance}
+[data-testid="stMain"] h1 {font-size: 1.72rem; padding-bottom: 0; font-weight: 700}
+[data-testid="stMain"] h1::before {
+    content: "";
+    display: inline-block;
+    vertical-align: -.18em;
+    margin-right: .5em;
+    height: 1.15em;
+    width: 1.15em;
+    background: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 40 40' fill='none'%3E%3Crect width='40' height='40' rx='10' fill='%23096654'/%3E%3Cpath stroke='white' stroke-width='2' stroke-linecap='round' d='M33 20a13 13 0 1 1-13-13 M27 20a7 7 0 1 1-7-7 M20 20L31 9'/%3E%3Ccircle cx='30' cy='10' r='3' fill='%23AEEDD3'/%3E%3C/svg%3E") no-repeat;
+}
+[data-testid="stAppViewContainer"] h3 {font-size: 1.18rem; font-weight: 650; padding-bottom: .1rem}
+[data-testid="stAppViewContainer"] [data-testid="stCaptionContainer"] {opacity: 1}
+[data-testid="stCaptionContainer"] p {line-height: 1.6; color: #536574}
+[data-testid="stMain"] [data-testid="stHeadingWithActionElements"] {margin-bottom: .35rem}
+[data-testid="stMain"] [data-testid="stVerticalBlock"] {gap: .8rem}
+[data-testid="stMain"] [role="tablist"] {gap: 1.8rem}
+[role="tab"] p {font-size: .96rem}
+[role="tab"][aria-selected="true"] {color: var(--radar-accent); border-color: currentColor}
+[role="tab"][aria-selected="true"] p {font-weight: 650}
+[role="tabpanel"] {padding-top: .8rem}
+[role="tab"][aria-selected="true"] .react-aria-SelectionIndicator {background-color: currentColor}
+.st-key-comparison table {font-variant-numeric: tabular-nums}
+.st-key-comparison table th {color: inherit; background-color: rgba(119, 143, 154, .1)}
+.st-key-comparison table :is(td,th):not(:first-child) {text-align: right !important}
+.st-key-kpi_strip {
+    background: rgba(18, 133, 110, .065);
+    border: 1px solid var(--radar-line);
+    padding: 1.1rem 1.3rem;
+    border-radius: 12px;
+    font-variant-numeric: tabular-nums;
+}
+[data-testid="stMetricValue"] {font-weight: 600; font-size: 1.48rem; letter-spacing: -.025em}
+.st-key-kpi_strip [data-testid="stMetricLabel"] p {font-size: .88rem}
+.st-key-priority_list {overflow-x: auto}
+.st-key-priority_list table {font-size: .89rem; line-height: 1.55; min-width: 47rem}
+.st-key-priority_list :is(td, th) {padding: .68rem .6rem; vertical-align: middle; text-align: left}
+.st-key-priority_list thead th {background-color: rgba(119, 143, 154, .1); color: inherit}
+.st-key-priority_list :is(td, th):is(:first-child,:nth-child(4)) {width: 4.5rem; text-align: center !important}
+.st-key-priority_list :is(td, th):is(:first-child,:nth-child(4)) p {white-space: nowrap}
+.st-key-priority_list :is(td, th):nth-child(2) {width: 17%; overflow-wrap: anywhere}
+.st-key-priority_list :is(td, th):nth-child(3) {width: 15%}
+.st-key-priority_list :is(th, td:nth-child(3)) p {font-weight: 600}
+.st-key-priority_list :is(td, th):nth-child(5) {width: 30%}
+.st-key-priority_list tr:has(td:first-child) td:first-child p {
+    display: inline-block; padding: .15rem .55rem; font-weight: 650; border-radius: 5px;
+    color: #794c0a; background: #fff3d8;
+}
+.st-key-priority_list tr:has(td:first-child) td:first-child p:has(strong) {color:#a33723; background:#ffebe4}
+.st-key-priority_list tbody tr:hover {background-color: color-mix(in srgb,#398977 7%,transparent)}
+[data-testid="stBaseButton-primary"], [data-testid="stBaseButton-primary"]:hover {
+    background: var(--radar-accent);
+    color: white;
+    border-color: transparent;
+}
+[data-testid="stBaseButton-primary"]:hover {filter: brightness(1.1)}
+[data-testid="stBaseButton-primary"]:disabled {opacity:.52}
+button:focus-visible {outline: 3px solid #449c8a; outline-offset: 2px}
+@media (max-width: 1190px) {
+    [data-testid="stMainBlockContainer"] {padding-inline: 1.35rem}
+    .st-key-kpi_strip [data-testid="stHorizontalBlock"] {display:grid; grid-template-columns:repeat(3,minmax(0,1fr))}
+    .st-key-kpi_strip [data-testid="stColumn"] {width:100%; min-width:0}
+}
+@media (max-width: 670px) {
+    [data-testid="stMainBlockContainer"] {padding-inline: 1rem}
+    [data-testid="stMain"] h1 {font-size:1.32rem}
+    [data-testid="stMain"] [role="tablist"] {gap:1.1rem}
+    .st-key-kpi_strip {padding: .85rem}
+    .st-key-kpi_strip [data-testid="stHorizontalBlock"] {grid-template-columns:repeat(2,minmax(0,1fr))}
+    [data-testid="stMetricValue"] {font-size:1.25rem}
+    .st-key-priority_list table {min-width:0; display:block}
+    .st-key-priority_list thead {position:absolute; clip-path:inset(100%); width:1px; height:1px}
+    .st-key-priority_list tbody {display:block}
+    .st-key-priority_list tbody tr {
+        display:grid;
+        grid-template-columns: 3rem minmax(0,1fr) auto;
+        gap:.45rem;
+        align-items:center;
+        padding:.85rem .7rem;
+        border-bottom:1px solid var(--radar-line);
+    }
+    .st-key-priority_list tbody tr td:nth-child(n) {
+        border:0; width:auto; padding:0; text-align:left !important; overflow-wrap:anywhere;
+    }
+    .st-key-priority_list tbody tr td:nth-child(4) {grid-column:3; grid-row:1}
+    .st-key-priority_list tbody tr td:nth-child(4) p::after {content:" 条信号"}
+    .st-key-priority_list tbody tr :is(td:nth-child(3),td:nth-child(5),td:nth-child(6)) {grid-column:1/-1}
+    .st-key-priority_list tbody tr td:nth-child(6) p::before {content:"核查方向 · "; font-weight:600}
+}
+@media (prefers-color-scheme: dark) {
+    [role="tab"][aria-selected="true"] {color: #74d4c6}
+    [data-testid="stCaptionContainer"] p {color: inherit}
+}
+@media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after {transition-duration: 0s !important; animation-duration: 0s !important}
+}

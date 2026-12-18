@@ -9,6 +9,8 @@ from typing import TypeVar
 
 import pandas as pd
 
+from src.config import DEFAULT_THRESHOLDS, Thresholds
+
 from src.diagnostics import diagnose_metrics
 from src.loader import FileSource, load_file
 from src.metrics import calculate_metrics
@@ -77,6 +79,7 @@ def run_pipeline(
     filename: str | None = None,
     group_by: str | Sequence[str] | None = None,
     sheet_name: str | None = None,
+    thresholds: Thresholds = DEFAULT_THRESHOLDS,
 ) -> PipelineResult:
     """Run Loader, Validator, Metrics, and Diagnostics in contract order.
 
@@ -110,7 +113,7 @@ def run_pipeline(
         producer="calculate_metrics",
     )
     diagnostics = _assert_stage_result(
-        diagnose_metrics(metrics, clean_data=validation.clean_data),
+        diagnose_metrics(metrics, clean_data=validation.clean_data, thresholds=thresholds),
         pd.DataFrame,
         stage="diagnostics",
         producer="diagnose_metrics",
@@ -120,6 +123,6 @@ def run_pipeline(
         validation=validation,
         metrics=metrics,
         diagnostics=diagnostics,
-        overview=build_overview(validation, metrics, diagnostics) if validation.report.valid_rows else None,
+        overview=build_overview(validation, metrics, diagnostics, thresholds) if validation.report.valid_rows else None,
         source_sheet=source_sheet,
     )

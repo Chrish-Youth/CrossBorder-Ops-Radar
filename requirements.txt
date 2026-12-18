@@ -1,4 +1,4 @@
 pandas
-streamlit
+streamlit>=1.62.0
 openpyxl
 openai==3.5.0

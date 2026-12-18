@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from enum import Enum
 from io import BytesIO
@@ -19,7 +19,9 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from src.config import DEFAULT_THRESHOLDS, Thresholds
 from src.pipeline import PipelineResult, PipelineStatus
+from src.report_zh import localize_workbook
 from src.overview import Overview, PERCENTAGE_COLUMNS, WEEKLY_METRICS, ratio_decimals
 from src.validator import ValidationResult
 
@@ -91,6 +93,7 @@ class ReportData:
     validation_issues: pd.DataFrame
     metrics: pd.DataFrame | None
     diagnostics: pd.DataFrame | None
+    thresholds: Thresholds = DEFAULT_THRESHOLDS
 
 
 def _copy_dataframe(dataframe: pd.DataFrame) -> pd.DataFrame:
@@ -182,6 +185,8 @@ def _overview_rows(overview: Overview) -> list[dict[str, Any]]:
         if metric in overview.totals:
             add("Overall", metric, overview.totals[metric])
 
+    for metric, limit in asdict(overview.thresholds).items():
+        add("Thresholds", metric, limit)
     weekly = overview.weekly
     if "reason" in weekly:
         add("Weekly comparison", "Status", weekly["reason"])
@@ -253,6 +258,7 @@ def build_report_data(pipeline_result: PipelineResult) -> ReportData:
     result = _validate_pipeline_result(pipeline_result)
     return ReportData(
         summary=_summary_dataframe(result),
+        thresholds=result.overview.thresholds if result.overview else DEFAULT_THRESHOLDS,
         validation_issues=validation_issues_dataframe(result.validation),
         metrics=None if result.metrics is None else _copy_dataframe(result.metrics),
         diagnostics=(
@@ -639,22 +645,22 @@ def _apply_date_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> None:
                 cell.number_format = DATE_FORMAT
 
 
-def _format_metric_cell(cell: Cell, metric: str, number_format: str) -> None:
+def _format_metric_cell(cell: Cell, metric: str, number_format: str, limits: Thresholds) -> None:
     if isinstance(cell.value, (int, float)) and number_format in (PERCENTAGE_FORMAT, ROAS_FORMAT):
-        places = ratio_decimals(metric, cell.value)
+        places = ratio_decimals(metric, cell.value, getattr(limits, metric, None))
         if places > 2:
             number_format = number_format.replace("0.00", "0." + "0" * places)
     cell.number_format = number_format
 
 
-def _apply_metrics_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> None:
+def _apply_metrics_formats(worksheet: Worksheet, dataframe: pd.DataFrame, limits: Thresholds) -> None:
     for column_index, column_name in enumerate(dataframe.columns, start=1):
         number_format = _metric_number_format(column_name)
         if number_format is None:
             continue
         for row_index in range(2, worksheet.max_row + 1):
             cell = worksheet.cell(row=row_index, column=column_index)
-            _format_metric_cell(cell, column_name, number_format)
+            _format_metric_cell(cell, column_name, number_format, limits)
 
 
 def _metric_number_format(metric: Any) -> str | None:
@@ -672,6 +678,7 @@ def _metric_number_format(metric: Any) -> str | None:
 def _apply_diagnostics_formats(
     worksheet: Worksheet,
     dataframe: pd.DataFrame,
+    limits: Thresholds,
 ) -> None:
     columns = {
         str(name): position for position, name in enumerate(dataframe.columns, 1)
@@ -690,10 +697,10 @@ def _apply_diagnostics_formats(
         if number_format is None:
             continue
         for column_index in formatted_columns:
-            _format_metric_cell(worksheet.cell(row=row_index, column=column_index), metric, number_format)
+            _format_metric_cell(worksheet.cell(row=row_index, column=column_index), metric, number_format, limits)
 
 
-def _apply_summary_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> None:
+def _apply_summary_formats(worksheet: Worksheet, dataframe: pd.DataFrame, limits: Thresholds) -> None:
     if "Value" not in dataframe.columns:
         return
     value_column = dataframe.columns.get_loc("Value") + 1
@@ -703,8 +710,8 @@ def _apply_summary_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> Non
         cell = worksheet.cell(row=row_index, column=value_column)
         section = worksheet.cell(row_index, section_column).value
         item = worksheet.cell(row_index, item_column).value
-        if section in ("Overall", "Previous 7 days", "Latest 7 days"):
-            _format_metric_cell(cell, item, _metric_number_format(item) or "General")
+        if section in ("Overall", "Thresholds", "Previous 7 days", "Latest 7 days"):
+            _format_metric_cell(cell, item, _metric_number_format(item) or "General", limits)
         elif section == "Change (%)" or item in ("day_coverage", "valid_row_rate"):
             cell.number_format = PERCENTAGE_FORMAT
         elif section == "Change (pp)":
@@ -755,6 +762,7 @@ def _validate_excel_row_limit(
 
 def _validate_excel_row_limits(report_data: ReportData) -> None:
     tables = (
+        (SHEET_NAMES[0], report_data.summary),
         (SHEET_NAMES[1], report_data.validation_issues),
         (SHEET_NAMES[2], report_data.metrics),
         (SHEET_NAMES[3], report_data.diagnostics),
@@ -774,7 +782,7 @@ def _build_workbook(report_data: ReportData) -> Workbook:
 
     _write_dataframe(summary_sheet, report_data.summary)
     _apply_date_formats(summary_sheet, report_data.summary)
-    _apply_summary_formats(summary_sheet, report_data.summary)
+    _apply_summary_formats(summary_sheet, report_data.summary, report_data.thresholds)
     _write_dataframe(validation_sheet, report_data.validation_issues)
     _apply_date_formats(validation_sheet, report_data.validation_issues)
 
@@ -783,21 +791,21 @@ def _build_workbook(report_data: ReportData) -> Workbook:
     else:
         _write_dataframe(metrics_sheet, report_data.metrics)
         _apply_date_formats(metrics_sheet, report_data.metrics)
-        _apply_metrics_formats(metrics_sheet, report_data.metrics)
+        _apply_metrics_formats(metrics_sheet, report_data.metrics, report_data.thresholds)
 
     if report_data.diagnostics is None:
         _write_not_generated(diagnostics_sheet)
     else:
         _write_dataframe(diagnostics_sheet, report_data.diagnostics)
         _apply_date_formats(diagnostics_sheet, report_data.diagnostics)
-        _apply_diagnostics_formats(diagnostics_sheet, report_data.diagnostics)
+        _apply_diagnostics_formats(diagnostics_sheet, report_data.diagnostics, report_data.thresholds)
 
     for worksheet in workbook.worksheets:
         _apply_alignment_and_widths(worksheet)
     return workbook
 
 
-def generate_excel_report(report_data: ReportData) -> bytes:
+def generate_excel_report(report_data: ReportData, *, chinese: bool = False) -> bytes:
     """Serialize ReportData as a valid XLSX workbook held entirely in memory."""
 
     data = _validate_report_data(report_data)
@@ -805,6 +813,8 @@ def generate_excel_report(report_data: ReportData) -> bytes:
         _validate_excel_row_limits(data)
         _validate_report_consistency(data)
         workbook = _build_workbook(data)
+        if chinese:
+            localize_workbook(workbook, _set_cell_value)
         output = BytesIO()
         workbook.save(output)
         return output.getvalue()

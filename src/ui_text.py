@@ -33,8 +33,8 @@ TEXT = {
     "daily_stock_scope": "库存和断货均按当日各站点 SKU 的记录判断。",
     "no_metrics": "没有可用于指标计算的有效数据。",
     "diagnostics": "诊断信号",
-    "diagnostics_help": "诊断使用演示默认阈值，不代表行业标准；诊断信号是数据观察，不能直接作为原因结论。",
-    "no_diagnostics": "当前数据未触发演示默认阈值下的诊断信号。",
+    "diagnostics_help": "诊断使用本次设定的阈值，不代表行业标准；诊断信号是数据观察，不能直接作为原因结论。",
+    "no_diagnostics": "当前数据未触发本次设定的阈值下的诊断信号。",
     "excel": "Excel 报表",
     "prepare_excel": "生成 Excel 报表",
     "preparing_excel": "正在生成 Excel 报表…",
@@ -166,12 +166,12 @@ DIAGNOSTIC_LABELS = {
     "OUT_OF_STOCK": "库存为零且期间有销售",
 }
 DIAGNOSTIC_MESSAGES = {
-    "HIGH_IMPRESSIONS_LOW_CTR": "曝光充足但点击率偏低：达到最低曝光要求，点击率低于演示默认阈值。",
-    "LOW_CVR": "转化率偏低：达到最低点击要求，转化率低于演示默认阈值。",
+    "HIGH_IMPRESSIONS_LOW_CTR": "曝光充足但点击率偏低：达到最低曝光要求，点击率低于本次设定的阈值。",
+    "LOW_CVR": "转化率偏低：达到最低点击要求，转化率低于本次设定的阈值。",
     "CLICKS_WITHOUT_ORDERS": "有点击但无订单：达到最低点击要求，但订单数为 0。",
     "SPEND_WITHOUT_ORDERS": "有广告花费但无订单：有广告花费且达到最低点击要求，但订单数为 0。",
-    "LOW_ROAS": "综合投产比偏低。总销售额与广告花费之比低于演示阈值。",
-    "LOW_AD_ROAS": "广告投入产出比偏低。广告归因销售额与广告花费之比低于演示阈值。",
+    "LOW_ROAS": "综合投产比偏低。总销售额与广告花费之比低于本次设定的阈值。",
+    "LOW_AD_ROAS": "广告投入产出比偏低。广告归因销售额与广告花费之比低于本次设定的阈值。",
     "HIGH_REFUND_RATE": "期间退款订单比偏高。请核查退款对应的原订单日期。",
     "OUT_OF_STOCK": "该站点 SKU 最新有效库存为零，且分析期内有销量。",
 }

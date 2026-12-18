@@ -113,6 +113,7 @@ def test_sample_context_scope_and_top_level_contract() -> None:
     assert context.version == INSIGHT_CONTEXT_VERSION == "1"
     assert context.analysis_scope["overall"]["base_measures"]["sales"] == 6368.22
     assert context.analysis_scope == {
+        "thresholds": {"ctr": 0.01, "cvr": 0.02, "roas": 1.0, "ad_roas": 1.0, "refund_rate": 0.1},
         "period": {
             "start": "2026-08-01", "end": "2026-08-14", "observed_days": 11, "calendar_days": 14,
             "day_coverage": 11 / 14, "valid_row_rate": 14 / 23,

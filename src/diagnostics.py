@@ -10,11 +10,8 @@ from typing import Any, Callable
 import pandas as pd
 
 from src.config import (
+    DEFAULT_THRESHOLDS, Thresholds,
     CLICKS_WITHOUT_ORDERS,
-    DEMO_HIGH_REFUND_RATE_THRESHOLD,
-    DEMO_LOW_CTR_THRESHOLD,
-    DEMO_LOW_CVR_THRESHOLD,
-    DEMO_LOW_ROAS_THRESHOLD,
     DEMO_MIN_CLICKS_FOR_LOW_CVR,
     DEMO_MIN_CLICKS_WITHOUT_ORDERS,
     DEMO_MIN_IMPRESSIONS_FOR_LOW_CTR,
@@ -89,6 +86,7 @@ class DiagnosticIssue:
 
 @dataclass(frozen=True)
 class _DiagnosticValues:
+    limits: Thresholds
     impressions: int
     clicks: int
     orders: int
@@ -144,10 +142,11 @@ def _number_value(
     return parsed
 
 
-def _read_values(row: dict[str, Any]) -> _DiagnosticValues:
+def _read_values(row: dict[str, Any], limits: Thresholds) -> _DiagnosticValues:
     ad_spend = _number_value(row, "ad_spend", allow_nan=False)
     assert ad_spend is not None
     return _DiagnosticValues(
+        limits=limits,
         impressions=_count_value(row, "impressions"),
         clicks=_count_value(row, "clicks"),
         orders=_count_value(row, "orders"),
@@ -189,19 +188,19 @@ def _check_high_impressions_low_ctr(
 ) -> DiagnosticIssue | None:
     if values.impressions < DEMO_MIN_IMPRESSIONS_FOR_LOW_CTR:
         return None
-    if values.ctr is None or values.ctr >= DEMO_LOW_CTR_THRESHOLD:
+    if values.ctr is None or values.ctr >= values.limits.ctr:
         return None
     return _issue(
         context,
         HIGH_IMPRESSIONS_LOW_CTR,
         "ctr",
         values.ctr,
-        DEMO_LOW_CTR_THRESHOLD,
+        values.limits.ctr,
         {
             "impressions": values.impressions,
             "minimum_impressions": DEMO_MIN_IMPRESSIONS_FOR_LOW_CTR,
         },
-        "CTR 低于 Demo 默认阈值，且曝光量达到最小样本要求。",
+        "CTR 低于本次阈值，且曝光量达到最小样本要求。",
     )
 
 
@@ -211,19 +210,19 @@ def _check_low_cvr(
 ) -> DiagnosticIssue | None:
     if values.clicks < DEMO_MIN_CLICKS_FOR_LOW_CVR:
         return None
-    if values.cvr is None or values.cvr >= DEMO_LOW_CVR_THRESHOLD:
+    if values.cvr is None or values.cvr >= values.limits.cvr:
         return None
     return _issue(
         context,
         LOW_CVR,
         "cvr",
         values.cvr,
-        DEMO_LOW_CVR_THRESHOLD,
+        values.limits.cvr,
         {
             "clicks": values.clicks,
             "minimum_clicks": DEMO_MIN_CLICKS_FOR_LOW_CVR,
         },
-        "SKU 关联订单数与点击量之比低于演示阈值，订单可能包含自然单。",
+        "SKU 关联订单数与点击量之比低于本次阈值，订单可能包含自然单。",
     )
 
 
@@ -280,16 +279,16 @@ def _check_low_roas(
 ) -> DiagnosticIssue | None:
     if values.ad_roas is not None or values.ad_spend <= DEMO_POSITIVE_AD_SPEND_FLOOR:
         return None
-    if values.roas is None or values.roas >= DEMO_LOW_ROAS_THRESHOLD:
+    if values.roas is None or values.roas >= values.limits.roas:
         return None
     return _issue(
         context,
         LOW_ROAS,
         "roas",
         values.roas,
-        DEMO_LOW_ROAS_THRESHOLD,
+        values.limits.roas,
         {"ad_spend": values.ad_spend},
-        "综合投产比（总销售额 ÷ 广告花费）低于演示阈值，需核查销售与投放数据。",
+        "综合投产比（总销售额 ÷ 广告花费）低于本次阈值，需核查销售与投放数据。",
     )
 
 
@@ -299,12 +298,12 @@ def _check_low_ad_roas(
 ) -> DiagnosticIssue | None:
     if values.ad_spend <= DEMO_POSITIVE_AD_SPEND_FLOOR:
         return None
-    if values.ad_roas is None or values.ad_roas >= DEMO_LOW_ROAS_THRESHOLD:
+    if values.ad_roas is None or values.ad_roas >= values.limits.ad_roas:
         return None
     return _issue(
-        context, LOW_AD_ROAS, "ad_roas", values.ad_roas, DEMO_LOW_ROAS_THRESHOLD,
+        context, LOW_AD_ROAS, "ad_roas", values.ad_roas, values.limits.ad_roas,
         {"ad_spend": values.ad_spend},
-        "广告归因销售额与广告花费之比（ROAS）低于演示阈值。",
+        "广告归因销售额与广告花费之比（ROAS）低于本次阈值。",
     )
 
 
@@ -316,7 +315,7 @@ def _check_high_refund_rate(
         return None
     if (
         values.refund_rate is None
-        or values.refund_rate <= DEMO_HIGH_REFUND_RATE_THRESHOLD
+        or values.refund_rate <= values.limits.refund_rate
     ):
         return None
     return _issue(
@@ -324,7 +323,7 @@ def _check_high_refund_rate(
         HIGH_REFUND_RATE,
         "refund_rate",
         values.refund_rate,
-        DEMO_HIGH_REFUND_RATE_THRESHOLD,
+        values.limits.refund_rate,
         {
             "orders": values.orders,
             "minimum_orders": DEMO_MIN_ORDERS_FOR_HIGH_REFUND_RATE,
@@ -460,7 +459,7 @@ def _site_stockouts(
     return alerts
 
 
-def _diagnose_metrics(dataframe: pd.DataFrame, clean_data: pd.DataFrame | None) -> pd.DataFrame:
+def _diagnose_metrics(dataframe: pd.DataFrame, clean_data: pd.DataFrame | None, thresholds: Thresholds) -> pd.DataFrame:
     _ensure_input_columns(dataframe)
     dimensions = _dimension_columns(dataframe)
     if dataframe.empty:
@@ -474,7 +473,7 @@ def _diagnose_metrics(dataframe: pd.DataFrame, clean_data: pd.DataFrame | None) 
     for items in dataframe[columns].itertuples(index=False, name=None):
         row = dict(zip(columns, items))
         context = {dimension: row[dimension] for dimension in dimensions}
-        values = _read_values(row)
+        values = _read_values(row, thresholds)
         for code in DIAGNOSTIC_RULE_ORDER:
             if code == OUT_OF_STOCK and stockouts is not None:
                 issues.extend(stockouts.get(tuple(context.values()), ()))
@@ -487,6 +486,7 @@ def _diagnose_metrics(dataframe: pd.DataFrame, clean_data: pd.DataFrame | None) 
 
 def diagnose_metrics(
     dataframe: pd.DataFrame, *, clean_data: pd.DataFrame | None = None,
+    thresholds: Thresholds = DEFAULT_THRESHOLDS,
 ) -> pd.DataFrame:
     """Diagnose groups, using site-level stock when source rows are available."""
 
@@ -497,7 +497,7 @@ def diagnose_metrics(
         )
 
     try:
-        return _diagnose_metrics(dataframe, clean_data)
+        return _diagnose_metrics(dataframe, clean_data, thresholds)
     except DiagnosticsError:
         raise
     except (TypeError, ValueError, OverflowError) as exc:

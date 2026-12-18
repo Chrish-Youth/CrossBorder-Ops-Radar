@@ -2,7 +2,8 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
+from decimal import Decimal
 from datetime import date, datetime
 import hashlib
 import json
@@ -15,6 +16,7 @@ import pandas as pd
 import streamlit as st
 
 from src import ui_text as ui
+from src.config import DEFAULT_THRESHOLDS, REQUIRED_COLUMNS, Thresholds
 
 from src.deepseek_provider import DeepSeekInsightProvider
 from src.diagnostics import DiagnosticsError
@@ -28,7 +30,7 @@ from src.insight_provider import InsightProviderError, generate_insight_with_met
 from src.insights import InsightContextError
 from src.loader import DataLoadError, excel_sheet_names
 from src.metrics import MetricsCalculationError
-from src.overview import Overview, PERCENTAGE_COLUMNS, WEEKLY_METRICS, format_ratio
+from src.overview import PERCENTAGE_COLUMNS, WEEKLY_METRICS, format_ratio
 from src.pipeline import PipelineError, PipelineResult, PipelineStatus, run_pipeline
 from src.report import (
     COUNT_COLUMNS,
@@ -85,52 +87,9 @@ _SESSION_DEFAULTS: dict[str, Any] = {
     "ai_error": None,
 }
 
-_APP_STYLES = """
-<style>
-:root {
-    --radar-primary: oklch(0.36 0.219 270);
-    --radar-bg: oklch(0.985 0.005 270);
-    --radar-surface: oklch(1 0 0);
-    --radar-ink: oklch(0.22 0.03 270);
-    --radar-muted: oklch(0.43 0.03 270);
-}
-[data-testid="stAppViewContainer"] {
-    background: var(--radar-bg);
-    color: var(--radar-ink);
-}
-[data-testid="stMainBlockContainer"] {
-    max-width: 1180px;
-    padding-top: 2.5rem;
-    padding-bottom: 4rem;
-}
-h1, h2, h3 {
-    color: var(--radar-ink);
-    letter-spacing: -0.02em;
-    text-wrap: balance;
-}
-p, [data-testid="stCaptionContainer"] {
-    text-wrap: pretty;
-}
-div.stButton > button[kind="primary"],
-a[data-testid="stBaseButton-primary"] {
-    background: var(--radar-primary);
-    color: white;
-    border: 0;
-}
-div.stButton > button[kind="primary"]:focus-visible,
-a[data-testid="stBaseButton-primary"]:focus-visible {
-    outline: 3px solid oklch(0.78 0.10 270);
-    outline-offset: 2px;
-}
-@media (prefers-reduced-motion: reduce) {
-    *, *::before, *::after {
-        scroll-behavior: auto !important;
-        transition-duration: 0.01ms !important;
-        animation-duration: 0.01ms !important;
-    }
-}
-</style>
-"""
+_ROOT = Path(__file__).resolve().parent
+_DEMO_FILE = _ROOT / "data/demo/operations_28d.xlsx"
+_APP_STYLES = (_ROOT / "src/dashboard.css").read_text(encoding="utf-8")
 
 
 @dataclass(frozen=True)
@@ -167,6 +126,7 @@ def build_analysis_signature(
     filename: str,
     group_by: list[str] | None,
     sheet_name: str | None = None,
+    thresholds: Thresholds = DEFAULT_THRESHOLDS,
 ) -> str:
     """Bind cached results to the upload, worksheet and grain."""
 
@@ -183,6 +143,7 @@ def build_analysis_signature(
     if sheet_name is not None:
         digest.update(b"\x00")
         digest.update(sheet_name.encode("utf-8"))
+    digest.update(json.dumps(asdict(thresholds), sort_keys=True).encode())
     return digest.hexdigest()
 
 
@@ -261,6 +222,7 @@ def execute_analysis(
     filename: str,
     group_by: list[str] | None,
     sheet_name: str | None = None,
+    thresholds: Thresholds = DEFAULT_THRESHOLDS,
 ) -> AnalysisArtifacts:
     """Run analysis and export together for callers requesting both artifacts."""
 
@@ -269,16 +231,17 @@ def execute_analysis(
         filename=filename,
         group_by=group_by,
         sheet_name=sheet_name,
+        thresholds=thresholds,
     )
     return _prepare_report(pipeline_result)
 
 
-def _prepare_report(pipeline_result: PipelineResult) -> AnalysisArtifacts:
+def _prepare_report(pipeline_result: PipelineResult, *, chinese: bool = False) -> AnalysisArtifacts:
     """Export an already computed analysis, including failed validation reports."""
     report_data: ReportData | None = None
     try:
         report_data = build_report_data(pipeline_result)
-        excel_bytes = generate_excel_report(report_data)
+        excel_bytes = generate_excel_report(report_data, chinese=True) if chinese else generate_excel_report(report_data)
         report_error = None
     except ReportError as error:
         excel_bytes = None
@@ -310,11 +273,11 @@ def _is_missing(value: Any) -> bool:
         return False
 
 
-def _format_metric_value(metric: str, value: Any) -> str:
+def _format_metric_value(metric: str, value: Any, limits: Thresholds = DEFAULT_THRESHOLDS) -> str:
     if _is_missing(value):
         return "—"
     if metric in PERCENTAGE_COLUMNS or metric in ("roas", "ad_roas"):
-        return format_ratio(metric, float(value))
+        return format_ratio(metric, float(value), getattr(limits, metric, None))
     if metric in USD_COLUMNS:
         return f"${float(value):,.2f}"
     if metric in COUNT_COLUMNS:
@@ -322,14 +285,14 @@ def _format_metric_value(metric: str, value: Any) -> str:
     return str(value)
 
 
-def build_metrics_display(metrics: pd.DataFrame) -> pd.DataFrame:
+def build_metrics_display(metrics: pd.DataFrame, limits: Thresholds = DEFAULT_THRESHOLDS) -> pd.DataFrame:
     """Create a display-only copy with explicit NaN and metric formatting."""
 
     display = metrics.copy(deep=True)
     for column in display.columns:
         if column in PERCENTAGE_COLUMNS | USD_COLUMNS | {"roas", "ad_roas"}:
             display[column] = display[column].map(
-                lambda value, metric=column: _format_metric_value(metric, value)
+                lambda value, metric=column: _format_metric_value(metric, value, limits)
             )
     return display
 
@@ -342,7 +305,7 @@ def _evidence_text(value: Any) -> str:
     return str(value)
 
 
-def build_diagnostics_display(diagnostics: pd.DataFrame) -> pd.DataFrame:
+def build_diagnostics_display(diagnostics: pd.DataFrame, limits: Thresholds = DEFAULT_THRESHOLDS) -> pd.DataFrame:
     """Create a display-only copy without changing diagnostic row order."""
 
     display = diagnostics.copy(deep=True)
@@ -366,7 +329,7 @@ def build_diagnostics_display(diagnostics: pd.DataFrame) -> pd.DataFrame:
         for column in ("actual_value", "threshold"):
             display[column] = pd.Series(
                 [
-                    _format_metric_value(metric, value)
+                    _format_metric_value(metric, value, limits)
                     for metric, value in zip(metrics, display[column].tolist())
                 ],
                 index=display.index,
@@ -607,23 +570,29 @@ def _render_table(frame: pd.DataFrame, table_kind: str, *, height: int) -> None:
     )
 
 
-def _render_overview(overview: Overview) -> None:
+def _render_overview(result: PipelineResult) -> None:
+    overview = result.overview
+    assert overview is not None
+    report = result.validation.report
+    if report.excluded_rows or report.warning_rows:
+        st.warning(f"排除 {report.excluded_rows:,} 行，{report.warning_rows:,} 行有警告。请查看「数据校验」后再解读指标。")
+    currency = "USD" if "currency" in result.validation.clean_data else "未提供币种，按 USD 计算"
     period, totals = overview.period, overview.totals
-    st.subheader("经营概览")
     st.caption(
         f"{period['start']} 至 {period['end']} · 有效日期 {period['observed_days']}/{period['calendar_days']} 天"
         f"（{period['day_coverage']:.1%}） · 有效行 {period['valid_row_rate']:.1%}"
-        f" · 共 {period['sku_count']:,} 个 SKU"
+        f" · 共 {period['sku_count']:,} 个 SKU · {currency}"
+        + (" · 已自定义阈值" if overview.thresholds != DEFAULT_THRESHOLDS else "")
     )
     indicators = [("销售额", "sales"), ("广告花费", "ad_spend"), ("综合投产比", "roas")]
     if "ad_roas" in totals:
         indicators.append(("广告 ROAS", "ad_roas"))
     indicators.append(("期间退款订单比", "refund_rate"))
-    columns = st.columns(len(indicators) + 1)
+    columns = st.container(key="kpi_strip").columns(len(indicators) + 1)
     for col, (label, key) in zip(columns, indicators):
-        col.metric(label, _format_metric_value(key, totals[key]))
+        col.metric(label, _format_metric_value(key, totals[key], overview.thresholds))
     columns[-1].metric("异常 SKU", f"{period['affected_skus']:,}")
-    st.caption("概览按所有有效行计算。日期覆盖率按首末有效日之间有记录的天数计算，不代表每个 SKU 均有记录。")
+
     weekly = overview.weekly
     if "reason" in weekly:
         st.caption(weekly["reason"])
@@ -636,23 +605,23 @@ def _render_overview(overview: Overview) -> None:
                 if change is not None:
                     delta = f"{change:+.2f} 个百分点" if key in PERCENTAGE_COLUMNS else f"{change:+.2%}"
                 rows.append({
-                    "指标": ui.FIELD_LABELS[key], weekly["previous"]: _format_metric_value(key, before),
-                    weekly["current"]: _format_metric_value(key, after), "变化": delta,
+                    "指标": ui.FIELD_LABELS[key], weekly["previous"]: _format_metric_value(key, before, overview.thresholds),
+                    weekly["current"]: _format_metric_value(key, after, overview.thresholds), "变化": delta,
                 })
-            st.table(pd.DataFrame(rows).set_index("指标"))
+            st.container(key="comparison").table(pd.DataFrame(rows).set_index("指标"))
             st.caption("以最新有效日为截止日。缺少分母或上期基数为零时，无法计算的变化显示为 —。")
 
     st.subheader("优先处理事项")
     tasks = overview.priorities
     if not tasks:
-        st.caption("按全周期 SKU 分析，未触发演示阈值。")
+        st.caption("按全周期 SKU 分析，未触发本次阈值。")
         return
     st.caption(
         f"全周期按 SKU 归并 · {period['sku_signals']:,} 条信号归为 {len(tasks):,} 项"
-        " · 同级按广告花费、销售额降序。断货按站点列出。下方明细按所选维度计算。"
+        " · 同级按广告花费、销售额降序。断货按站点列出，明细按所选维度计算。"
     )
-    st.table(pd.DataFrame([{
-        "优先级": task["priority"], "SKU": task["sku"], "主要问题": task["issue"],
+    st.container(key="priority_list").table(pd.DataFrame([{
+        "优先级": "**高**" if task["priority"] == "高" else "中", "SKU": task["sku"], "主要问题": task["issue"],
         "信号数": len(task["codes"]), "数据事实": task["fact"], "建议核查": task["check"],
     } for task in tasks[:10]], index=range(1, min(10, len(tasks)) + 1)))
     if len(tasks) > 10:
@@ -723,7 +692,7 @@ def _render_metrics(result: PipelineResult, group_label: str) -> None:
     else:
         st.caption(ui.TEXT["stock_scope"].format(latest=result.validation.clean_data["date"].max()))
     _render_table(
-        build_metrics_display(result.metrics), "metrics",
+        build_metrics_display(result.metrics, result.overview.thresholds), "metrics",
         height=min(520, 38 * (len(result.metrics) + 1)),
     )
 
@@ -732,28 +701,37 @@ def _render_diagnostics(result: PipelineResult) -> None:
     if result.status is not PipelineStatus.SUCCESS or result.diagnostics is None:
         return
     st.subheader(ui.TEXT['diagnostics'])
-    st.caption(
-        ui.TEXT['diagnostics_help']
-    )
+    st.caption(ui.TEXT["diagnostics_help"])
+    t = result.overview.thresholds
+    st.caption(f"CTR < {t.ctr:.2%} · CVR < {t.cvr:.2%} · MER < {t.roas:.2f}x · 广告 ROAS < {t.ad_roas:.2f}x · 期间退款订单比 > {t.refund_rate:.2%}")
     if result.diagnostics.empty:
         st.info(
             ui.TEXT['no_diagnostics']
         )
         return
     _render_table(
-        build_diagnostics_display(result.diagnostics), "diagnostics",
+        build_diagnostics_display(result.diagnostics, result.overview.thresholds), "diagnostics",
         height=min(520, 44 * (len(result.diagnostics) + 1)),
     )
 
 
+def _clear_report() -> None:
+    st.session_state.excel_bytes = None
+    st.session_state.report_error = None
+
+
 def _render_download(result: PipelineResult) -> None:
     st.subheader(ui.TEXT['excel'])
+    language = st.radio("报表格式", ["中文报表", "原始字段版"], horizontal=True,
+                        key="report_language", on_change=_clear_report)
+    chinese = language == "中文报表"
+    st.caption("中文报表适合阅读和复盘。原始字段版保留英文表名、字段和 JSON 判断依据，便于程序处理。")
     action = st.empty()
     if st.session_state.excel_bytes is None and action.button(
         ui.TEXT["prepare_excel"], key="prepare_excel_report",
     ):
         with st.spinner(ui.TEXT["preparing_excel"]):
-            artifacts = _prepare_report(result)
+            artifacts = _prepare_report(result, chinese=chinese)
         st.session_state.excel_bytes = artifacts.excel_bytes
         st.session_state.report_error = artifacts.report_error
     if st.session_state.report_error is not None:
@@ -763,12 +741,41 @@ def _render_download(result: PipelineResult) -> None:
     action.download_button(
         ui.TEXT['download_excel'],
         data=st.session_state.excel_bytes,
-        file_name=st.session_state.download_filename,
+        file_name=(st.session_state.download_filename.removesuffix(DOWNLOAD_FILENAME_SUFFIX) + "_经营报告.xlsx"
+                   if chinese else st.session_state.download_filename),
         mime=DOWNLOAD_MIME,
         key="download_excel_report",
         type="primary",
         on_click="ignore",
     )
+
+
+_LIMIT_LABELS = {
+    "ctr": "最低点击率 CTR（%）", "cvr": "最低转化率 CVR（%）",
+    "roas": "最低综合投产比 MER（倍）", "ad_roas": "最低广告 ROAS（倍）",
+    "refund_rate": "最高期间退款订单比（%）",
+}
+
+
+def _reset_limits() -> None:
+    for name in _LIMIT_LABELS:
+        st.session_state.pop(f"limit_{name}", None)
+
+
+def _threshold_controls() -> Thresholds:
+    values = {}
+    with st.expander("诊断阈值"):
+        st.caption("低于下限或高于上限才提示。只影响本次会话，最低样本量保持不变。")
+        for name, label in _LIMIT_LABELS.items():
+            scale = 100 if name in PERCENTAGE_COLUMNS else 1
+            value = st.number_input(
+                label, min_value=0.0, max_value=100.0 if name == "ctr" else None,
+                value=getattr(DEFAULT_THRESHOLDS, name) * scale,
+                step=0.1, format="%.2f", key=f"limit_{name}",
+            )
+            values[name] = float(Decimal(str(round(value, 2))) / scale)
+        st.button("恢复默认阈值", on_click=_reset_limits, width="stretch")
+    return Thresholds(**values)
 
 
 def _select_worksheet(content: bytes, filename: str) -> str | None:
@@ -794,81 +801,81 @@ def main() -> None:
 
     st.set_page_config(
         page_title=APP_TITLE,
-        page_icon="🌐",
+        page_icon=":material/radar:",
         layout="wide",
     )
-    st.markdown(_APP_STYLES, unsafe_allow_html=True)
+    st.html(f"<style>{_APP_STYLES}</style>")
     _initialize_session_state()
-
     st.title(APP_TITLE)
     st.caption(APP_SUBTITLE)
-    st.write(
-        ui.TEXT['intro']
-    )
+    with st.sidebar:
+        st.subheader(ui.TEXT["upload_section"])
+        upload = st.file_uploader(
+            ui.TEXT["upload"], type=["csv", "xlsx"], help=ui.TEXT["upload_help"],
+            key="operations_data_upload",
+        )
+        if upload is not None:
+            st.session_state.demo = False
+        elif st.session_state.get("demo"):
+            if st.button("退出演示", key="exit_demo", width="stretch"):
+                st.session_state.demo = False
+                st.rerun()
+        elif st.button("体验 28 天演示", key="use_demo", width="stretch"):
+            st.session_state.demo = True
+            st.rerun()
 
-    st.subheader(ui.TEXT['upload_section'])
-    uploaded_file = st.file_uploader(
-        ui.TEXT['upload'],
-        type=["csv", "xlsx"],
-        accept_multiple_files=False,
-        help=ui.TEXT['upload_help'],
-        key="operations_data_upload",
-    )
-    group_label = st.selectbox(
-        ui.TEXT['analysis_level'],
-        options=tuple(GROUP_BY_OPTIONS),
-        format_func=ui.GROUP_LABELS.__getitem__,
-        key="analysis_level",
-        index=tuple(GROUP_BY_OPTIONS).index(DEFAULT_GROUP_BY_LABEL),
-    )
-    group_by = resolve_group_by(group_label)
-
-    file_bytes: bytes | None = None
-    sheet_name = None
-    sheet_error = None
-    needs_selection = False
-    current_signature: str | None = None
-    if uploaded_file is not None:
-        file_bytes = uploaded_file.getvalue()
-        if uploaded_file.name.lower().endswith(".xlsx"):
+        is_demo = st.session_state.get("demo", False)
+        filename = upload.name if upload is not None else None
+        file_bytes = upload.getvalue() if upload is not None else None
+        if is_demo:
+            filename, file_bytes = _DEMO_FILE.name, _DEMO_FILE.read_bytes()
+        sheet_name = None
+        sheet_error = None
+        needs_selection = False
+        if filename and filename.lower().endswith(".xlsx"):
             try:
-                sheet_name = _select_worksheet(file_bytes, uploaded_file.name)
+                sheet_name = _select_worksheet(file_bytes, filename)
                 needs_selection = sheet_name is None
             except DataLoadError as error:
                 sheet_error = error_presentation(error)
-        current_signature = build_analysis_signature(
-            file_bytes,
-            uploaded_file.name,
-            group_by,
-            sheet_name,
+        group_label = st.selectbox(
+            ui.TEXT["analysis_level"], options=tuple(GROUP_BY_OPTIONS),
+            format_func=ui.GROUP_LABELS.__getitem__, key="analysis_level",
+            index=tuple(GROUP_BY_OPTIONS).index(DEFAULT_GROUP_BY_LABEL),
         )
-    _sync_analysis_signature(current_signature)
-
-    run_clicked = st.button(
-        ui.TEXT['run'],
-        type="primary",
-        disabled=uploaded_file is None or needs_selection or sheet_error is not None,
-        key="run_analysis",
-    )
+        group_by = resolve_group_by(group_label)
+        thresholds = _threshold_controls()
+        current_signature = (
+            build_analysis_signature(file_bytes, filename, group_by, sheet_name, thresholds)
+            if file_bytes is not None else None
+        )
+        _sync_analysis_signature(current_signature)
+        run_clicked = st.button(
+            ui.TEXT["run"], type="primary", width="stretch",
+            disabled=file_bytes is None or needs_selection or sheet_error is not None,
+            key="run_analysis",
+        )
+        st.caption("文件在本机分析。仅在主动生成 AI 洞察时发送经营汇总和诊断明细。")
     if sheet_error is not None:
         _render_error(sheet_error)
         return
     if needs_selection:
         st.info(ui.ERROR_MESSAGES["SHEET_SELECTION_REQUIRED"])
         return
-    if run_clicked and uploaded_file is not None and file_bytes is not None:
+    if (run_clicked or (is_demo and not st.session_state.analysis_signature)) and file_bytes is not None:
         _clear_analysis_state()
         st.session_state.analysis_signature = current_signature
         with st.spinner(ui.TEXT['analyzing']):
             try:
                 result = run_pipeline(
                     file_bytes,
-                    filename=uploaded_file.name,
+                    filename=filename,
                     group_by=group_by,
                     sheet_name=sheet_name,
+                    thresholds=thresholds,
                 )
                 st.session_state.pipeline_result = result
-                st.session_state.download_filename = build_download_filename(uploaded_file.name)
+                st.session_state.download_filename = build_download_filename(filename)
                 if result.status is not PipelineStatus.SUCCESS:
                     _clear_ai_state()
             except (
@@ -882,8 +889,17 @@ def main() -> None:
                 logger.exception("Unexpected application error during analysis")
                 st.session_state.analysis_error = error_presentation(error)
 
-    if uploaded_file is None:
+    if file_bytes is None:
         st.info(ui.TEXT['no_upload'])
+        st.subheader("先用演示数据试一次")
+        st.write("选择侧栏的「体验 28 天演示」，查看商品断货、广告转化和退款异常，再展开周环比对比最近两周。")
+        st.download_button("下载 28 天示例表", _DEMO_FILE.read_bytes(), _DEMO_FILE.name,
+                           mime=DOWNLOAD_MIME, key="download_demo", on_click="ignore")
+        st.divider()
+        st.subheader("准备自己的数据")
+        st.write("每行填写一天内同一平台、国家和 SKU 的经营数据。金额请统一为美元。")
+        st.code(",".join(REQUIRED_COLUMNS), language=None, wrap_lines=True)
+        st.caption("可选列 currency 用于核对币种，ad_sales 用于计算广告归因 ROAS。")
         return
 
     analysis_error = st.session_state.analysis_error
@@ -895,13 +911,24 @@ def main() -> None:
         st.info(ui.TEXT['ready'])
         return
 
-    if result.overview is not None:
-        _render_overview(result.overview)
-    _render_validation(result)
-    _render_metrics(result, group_label)
-    _render_diagnostics(result)
-    _render_download(result)
-    _render_ai_section(result)
+    if result.overview is None:
+        _render_validation(result)
+        _render_download(result)
+        return
+
+    tabs = st.tabs(["经营概览", "数据校验", "运营指标", "诊断信号", "Excel 报表", "AI 洞察"])
+    with tabs[0]:
+        _render_overview(result)
+    with tabs[1]:
+        _render_validation(result)
+    with tabs[2]:
+        _render_metrics(result, group_label)
+    with tabs[3]:
+        _render_diagnostics(result)
+    with tabs[4]:
+        _render_download(result)
+    with tabs[5]:
+        _render_ai_section(result)
 
 
 if __name__ == "__main__":

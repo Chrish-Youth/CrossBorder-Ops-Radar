@@ -26,6 +26,7 @@ from src.config import (
 )
 from src.diagnostics import DIAGNOSTIC_ISSUE_COLUMNS
 from src.metrics import BASE_MEASURES, DERIVED_METRICS
+from src.config import Thresholds
 from src.pipeline import PipelineResult, PipelineStatus, run_pipeline
 from src.report import (
     COUNT_FORMAT,
@@ -231,6 +232,37 @@ def test_workbook_has_fixed_structure_and_table_usability() -> None:
         assert worksheet.auto_filter.ref == worksheet.dimensions
         assert all(cell.font.bold for cell in worksheet[1])
         assert worksheet.sheet_view.showGridLines is False
+
+
+def test_chinese_workbook_uses_numeric_thresholds_and_keeps_formula_like_identifiers_as_text():
+    result = run_pipeline(
+        csv_content(make_row(sku="=5+2", ad_spend=100, sales=149.99, inventory=0)),
+        group_by="sku", filename="example.csv", thresholds=Thresholds(roas=1.5),
+    )
+    data = build_report_data(result)
+    workbook = load_workbook(BytesIO(generate_excel_report(data, chinese=True)))
+    assert workbook.sheetnames == ["经营概览", "校验明细", "运营指标", "诊断明细"]
+    summary = {(section, key): value for section, key, value in list(workbook["经营概览"].values)[1:]}
+    assert summary["诊断阈值", "综合投产比（MER）"] == 1.5
+    assert summary["整体经营指标", "销售额（USD）"] == 149.99
+    assert workbook["运营指标"]["A2"].value == "=5+2"
+    assert workbook["运营指标"]["A2"].data_type == "s"
+    assert workbook["运营指标"].freeze_panes == "B2"
+    assert workbook["诊断明细"]["E2"].number_format == '0.0000"x"'
+    assert "快照日期" in workbook["诊断明细"]["G3"].value
+    assert workbook["诊断明细"]["F2"].value == 1.5
+    original = load_workbook(BytesIO(generate_excel_report(data)))
+    assert original.sheetnames == list(SHEET_NAMES)
+    assert original["Metrics"]["A1"].value == "sku"
+    assert summary_values(data)["Thresholds", "roas"] == 1.5
+
+
+def test_chinese_workbook_for_fatal_input_explains_why_there_are_no_metrics():
+    result = run_pipeline(b"sku,sales\nA,10\n", filename="missing.csv")
+    wb = load_workbook(BytesIO(generate_excel_report(build_report_data(result), chinese=True)))
+    assert wb["校验明细"]["A2"].value == "致命错误"
+    assert wb["经营概览"]["C2"].value == "文件校验失败"
+    assert "校验明细" in wb["运营指标"]["A1"].value
 
 
 def test_sample_metrics_values_and_formats_match_metrics_dataframe() -> None:

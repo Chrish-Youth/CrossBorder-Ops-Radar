@@ -1,5 +1,8 @@
 """Shared input fields and diagnostic defaults."""
 
+from dataclasses import asdict, dataclass
+from math import isfinite
+
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "date",
     "marketplace",
@@ -98,3 +101,24 @@ DEMO_HIGH_REFUND_RATE_THRESHOLD = 0.10
 
 DEMO_OUT_OF_STOCK_INVENTORY = 0
 DEMO_MIN_UNITS_SOLD_FOR_STOCKOUT = 1
+
+
+@dataclass(frozen=True)
+class Thresholds:
+    """Per-run ratio limits. Percentages are fractions, roas is the legacy MER key."""
+
+    ctr: float = DEMO_LOW_CTR_THRESHOLD
+    cvr: float = DEMO_LOW_CVR_THRESHOLD
+    roas: float = DEMO_LOW_ROAS_THRESHOLD
+    ad_roas: float = DEMO_LOW_ROAS_THRESHOLD
+    refund_rate: float = DEMO_HIGH_REFUND_RATE_THRESHOLD
+
+    def __post_init__(self) -> None:
+        for name, value in asdict(self).items():
+            if type(value) not in (float, int) or not isfinite(value) or value < 0:
+                raise ValueError(f"{name} 阈值必须是有限的非负数。")
+        if self.ctr > 1:
+            raise ValueError("点击率阈值不能超过 100%。")
+
+
+DEFAULT_THRESHOLDS = Thresholds()

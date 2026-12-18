@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import date, datetime
 from enum import Enum
 from math import isfinite
@@ -40,7 +40,7 @@ NON_FINITE_INSIGHT_VALUE = "NON_FINITE_INSIGHT_VALUE"
 INSIGHT_CONTEXT_LIMITATIONS: tuple[str, ...] = (
     "Metrics are deterministic outputs calculated by the application.",
     (
-        "Diagnostic signals use Demo Default Thresholds and are not industry "
+        "Diagnostic signals use the selected thresholds and are not industry "
         "standards."
     ),
     "Diagnostic signals are observations, not proven root causes.",
@@ -378,6 +378,7 @@ def _analysis_scope(result: PipelineResult, dimensions: tuple[str, ...]) -> dict
     }
     if result.overview is not None:
         scope["period"] = dict(result.overview.period)
+        scope["thresholds"] = asdict(result.overview.thresholds)
         scope["overall"] = _metric_record(pd.DataFrame([result.overview.totals]), 0, ())
     return scope
 

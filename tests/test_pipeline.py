@@ -20,7 +20,9 @@ from src.config import (
     OUT_OF_STOCK,
     REQUIRED_COLUMNS,
     SPEND_WITHOUT_ORDERS,
+    Thresholds,
 )
+from src.insights import build_insight_context
 from src.diagnostics import DIAGNOSTIC_ISSUE_COLUMNS, DiagnosticsError
 from src.loader import DataLoadError
 from src.metrics import (
@@ -326,6 +328,34 @@ def test_overview_weekly_windows_are_complete_and_ratios_use_period_totals():
     assert "reason" in rejected.overview.weekly
 
 
+def test_thresholds_reach_selected_grain_sku_rollup_and_ai_without_leaking_across_runs():
+    data = csv_content(make_row(ad_sales=75), columns=(*REQUIRED_COLUMNS, "ad_sales"))
+    limits = Thresholds(ctr=.06, cvr=.11, roas=8, ad_roas=2, refund_rate=.25)
+    result = run_pipeline(data, filename="limits.csv", group_by="country", thresholds=limits)
+    assert dict(zip(result.diagnostics["code"], result.diagnostics["threshold"])) == {
+        HIGH_IMPRESSIONS_LOW_CTR: .06, LOW_CVR: .11, LOW_AD_ROAS: 2,
+    }
+    assert result.overview.period["affected_skus"] == 1 and result.overview.period["sku_signals"] == 3
+    context = build_insight_context(result)
+    assert context.analysis_scope["thresholds"]["ad_roas"] == 2
+    assert "阈值 11.00%" in str(result.overview.priorities)
+    assert run_pipeline(data, filename="limits.csv").diagnostics.empty
+
+
+@pytest.mark.parametrize("bad", [{"ctr": 1.01}, {"roas": -1}, {"ad_roas": float("nan")},
+                                {"cvr": float("inf")}, {"refund_rate": True}])
+def test_reject_invalid_thresholds(bad):
+    with pytest.raises(ValueError):
+        Thresholds(**bad)
+
+
+def test_custom_limits_are_strict_and_do_not_remove_minimum_sample_checks():
+    limits = Thresholds(ctr=.05, cvr=.10, roas=4, refund_rate=.20)
+    data = csv_content(make_row(refunds=2), make_row(sku="tiny", impressions=50, clicks=1, orders=1, refunds=1))
+    result = run_pipeline(data, filename="equal.csv", thresholds=limits, group_by="sku")
+    assert result.diagnostics.empty
+
+
 def test_execution_order_and_stage_results_are_passed_by_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -366,7 +396,7 @@ def test_execution_order_and_stage_results_are_passed_by_identity(
         assert group_by is requested_group_by
         return metrics
 
-    def fake_diagnostics(dataframe: pd.DataFrame, *, clean_data: pd.DataFrame) -> pd.DataFrame:
+    def fake_diagnostics(dataframe: pd.DataFrame, *, clean_data: pd.DataFrame, thresholds) -> pd.DataFrame:
         events.append("diagnostics")
         assert dataframe is metrics
         assert clean_data is clean
@@ -376,7 +406,7 @@ def test_execution_order_and_stage_results_are_passed_by_identity(
     monkeypatch.setattr(pipeline_module, "validate_dataframe", fake_validate)
     monkeypatch.setattr(pipeline_module, "calculate_metrics", fake_metrics)
     monkeypatch.setattr(pipeline_module, "diagnose_metrics", fake_diagnostics)
-    def fake_overview(validated, groups, signals):
+    def fake_overview(validated, groups, signals, thresholds):
         events.append("overview")
         assert validated is validation and groups is metrics and signals is diagnostics
         return object()
@@ -461,7 +491,7 @@ def test_invalid_diagnostics_result_raises_pipeline_error(
     monkeypatch.setattr(
         pipeline_module,
         "diagnose_metrics",
-        lambda _dataframe, *, clean_data: None,
+        lambda _dataframe, *, clean_data, thresholds: None,
     )
 
     with pytest.raises(PipelineError) as exc_info:
@@ -523,7 +553,7 @@ def test_diagnostics_failure_propagates_without_partial_success(
 ) -> None:
     failure = DiagnosticsError("TEST_DIAGNOSTICS_FAILURE", "diagnostics failed")
 
-    def fail_diagnostics(dataframe: pd.DataFrame, *, clean_data: pd.DataFrame) -> None:
+    def fail_diagnostics(dataframe: pd.DataFrame, *, clean_data: pd.DataFrame, thresholds) -> None:
         raise failure
 
     monkeypatch.setattr(pipeline_module, "diagnose_metrics", fail_diagnostics)

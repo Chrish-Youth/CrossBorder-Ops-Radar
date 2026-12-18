@@ -225,6 +225,18 @@ def assert_sample_facts(output: InsightOutput, payload: dict) -> None:
     assert output.to_dict() == expected
 
 
+def test_no_orders_facts_show_clicks_and_spend_once_without_dropping_evidence(sample_context):
+    payload = valid_payload(sample_context)
+    item = payload["priority_insights"][0]
+    item["scope"] = {"sku": "SKU-NO-ORDER"}
+    item["evidence_codes"] = ["LOW_CVR", "CLICKS_WITHOUT_ORDERS", "SPEND_WITHOUT_ORDERS", "LOW_ROAS"]
+    result = generate_insight(sample_context, provider=MockInsightProvider(raw_json(payload)))
+    facts = result.priority_insights[0].observation
+    assert facts.count("次点击") == facts.count("花费") == 1
+    assert "CVR" in facts and "MER" in facts
+    assert list(result.priority_insights[0].evidence_codes) == item["evidence_codes"]
+
+
 def test_sample_mock_provider_e2e_and_public_contract(
     sample_context: InsightContext,
 ) -> None:

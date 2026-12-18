@@ -450,7 +450,7 @@ def test_system_prompt_freezes_core_reasoning_boundaries(
     assert "use only the supplied insightcontext" in system
     assert "do not recalculate" in system
     assert "not proven root causes" in system
-    assert "demo default thresholds" in system
+    assert "analysis_scope.thresholds" in system
     assert "hypotheses" in system
     assert "investigation steps" in system
     assert "external benchmarks" in system

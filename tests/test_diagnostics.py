@@ -321,7 +321,7 @@ def test_structured_issue_preserves_group_context_and_evidence() -> None:
         "impressions": 1000,
         "minimum_impressions": DEMO_MIN_IMPRESSIONS_FOR_LOW_CTR,
     }
-    assert "Demo 默认阈值" in issue["message"]
+    assert "本次阈值" in issue["message"]
 
 
 def test_nan_ratios_do_not_trigger_ratio_diagnostics() -> None:
