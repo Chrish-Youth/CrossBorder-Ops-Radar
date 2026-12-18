@@ -30,10 +30,14 @@ from src.loader import DataLoadError
 from src.metrics import MetricsCalculationError
 from src.pipeline import PipelineError, PipelineResult, PipelineStatus, run_pipeline
 from src.report import (
+    COUNT_COLUMNS,
+    PERCENTAGE_COLUMNS,
+    USD_COLUMNS,
     ReportData,
     ReportError,
     build_report_data,
     generate_excel_report,
+    ratio_decimals,
     validation_issues_dataframe,
 )
 
@@ -81,16 +85,6 @@ _SESSION_DEFAULTS: dict[str, Any] = {
     "ai_coverage": None,
     "ai_error": None,
 }
-
-_PERCENTAGE_COLUMNS: frozenset[str] = frozenset(
-    {"ctr", "cvr", "refund_rate"}
-)
-_USD_COLUMNS: frozenset[str] = frozenset(
-    {"sales", "ad_spend", "gmv", "aov", "cpc", "cpa"}
-)
-_COUNT_METRICS: frozenset[str] = frozenset(
-    {"impressions", "clicks", "orders", "units_sold", "refunds", "inventory"}
-)
 
 _APP_STYLES = """
 <style>
@@ -314,13 +308,13 @@ def _is_missing(value: Any) -> bool:
 def _format_metric_value(metric: str, value: Any) -> str:
     if _is_missing(value):
         return "—"
-    if metric in _PERCENTAGE_COLUMNS:
-        return f"{float(value):.2%}"
-    if metric in _USD_COLUMNS:
+    if metric in PERCENTAGE_COLUMNS or metric in ("roas", "ad_roas"):
+        number = float(value)
+        places = ratio_decimals(metric, number)
+        return f"{number:.{places}%}" if metric in PERCENTAGE_COLUMNS else f"{number:.{places}f}x"
+    if metric in USD_COLUMNS:
         return f"${float(value):,.2f}"
-    if metric == "roas":
-        return f"{float(value):.2f}x"
-    if metric in _COUNT_METRICS:
+    if metric in COUNT_COLUMNS:
         return f"{int(value):,}"
     return str(value)
 
@@ -330,7 +324,7 @@ def build_metrics_display(metrics: pd.DataFrame) -> pd.DataFrame:
 
     display = metrics.copy(deep=True)
     for column in display.columns:
-        if column in _PERCENTAGE_COLUMNS | _USD_COLUMNS | {"roas"}:
+        if column in PERCENTAGE_COLUMNS | USD_COLUMNS | {"roas", "ad_roas"}:
             display[column] = display[column].map(
                 lambda value, metric=column: _format_metric_value(metric, value)
             )
@@ -350,6 +344,15 @@ def build_diagnostics_display(diagnostics: pd.DataFrame) -> pd.DataFrame:
 
     display = diagnostics.copy(deep=True)
     if "evidence" in display.columns:
+        sites = display["evidence"].map(
+            lambda item: (
+                f"{item['marketplace']} / {item['country']} / {item['sku']} · {item['snapshot_date']}"
+                if isinstance(item, dict) and {"marketplace", "country", "sku", "snapshot_date"} <= item.keys()
+                else ""
+            )
+        )
+        if sites.ne("").any():
+            display.insert(display.columns.get_loc("evidence"), "stock_site", sites)
         display["evidence"] = display["evidence"].map(_evidence_text)
     if {
         "metric",
@@ -401,8 +404,8 @@ def _ai_error_message(code: object) -> str:
 
 def _run_ai_generation(result: PipelineResult) -> None:
     try:
-        provider = DeepSeekInsightProvider()
         context = build_generation_context(result)
+        provider = DeepSeekInsightProvider()
         generation = generate_insight_with_metadata(context, provider=provider)
     except (InsightContextError, InsightPromptError, InsightOutputError, InsightProviderError) as error:
         st.session_state.ai_error = _ai_error_message(error.code)
@@ -627,6 +630,11 @@ def _render_validation(result: PipelineResult) -> None:
             ui.TEXT['validation_failed']
         )
     else:
+        st.caption(ui.TEXT["verified_usd" if "currency" in result.validation.clean_data else "assumed_usd"])
+        if result.status is PipelineStatus.NO_VALID_ROWS:
+            st.warning(ui.TEXT["no_valid_rows"])
+        elif report.excluded_rows:
+            st.caption(ui.TEXT["coverage"].format(ratio=report.valid_rows / report.total_rows))
         if report.errors:
             st.error(
                 ui.TEXT["validation_errors"].format(count=len(report.errors))
@@ -635,7 +643,7 @@ def _render_validation(result: PipelineResult) -> None:
             st.warning(
                 ui.TEXT["validation_warnings"].format(count=len(report.warnings))
             )
-        if not report.errors and not report.warnings:
+        if result.status is PipelineStatus.SUCCESS and not report.errors and not report.warnings:
             st.success(ui.TEXT['validation_clean'])
 
     issues = validation_issues_dataframe(result.validation)
@@ -656,6 +664,11 @@ def _render_metrics(result: PipelineResult, group_label: str) -> None:
     if result.metrics.empty:
         st.info(ui.TEXT['no_metrics'])
         return
+    st.caption(ui.TEXT["metric_scope"])
+    if "date" in result.metrics:
+        st.caption(ui.TEXT["daily_stock_scope"])
+    else:
+        st.caption(ui.TEXT["stock_scope"].format(latest=result.validation.clean_data["date"].max()))
     _render_table(
         build_metrics_display(result.metrics), "metrics",
         height=min(520, 38 * (len(result.metrics) + 1)),

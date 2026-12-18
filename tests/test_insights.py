@@ -149,6 +149,7 @@ def test_sample_metric_record_matches_metrics_without_recalculation() -> None:
         "ad_spend": pytest.approx(310.0),
         "refunds": 3,
         "inventory": 95,
+        "inventory_as_of": "2026-08-02",
     }
     assert record["derived_metrics"]["ctr"] == pytest.approx(source["ctr"])
     assert record["derived_metrics"]["cvr"] == pytest.approx(source["cvr"])
@@ -380,27 +381,34 @@ def test_success_with_no_diagnostics_is_legal_and_does_not_create_signal() -> No
     assert context.analysis_scope["diagnostic_signal_count"] == 0
 
 
-def test_empty_success_is_legal_and_preserves_empty_scope() -> None:
+def test_attribution_and_stock_evidence_reach_ai_without_export_metadata() -> None:
+    result = run_pipeline(csv_content(
+        make_row(currency="USD", ad_sales=5, export_batch="private-batch"),
+        make_row(country="DE", currency="USD", ad_sales=10, inventory=0),
+        columns=(*REQUIRED_COLUMNS, "currency", "ad_sales", "export_batch"),
+    ), filename="sites.csv")
+    context = build_insight_context(result)
+    record, = context.metric_records
+    assert record["base_measures"]["ad_sales"] == 15
+    assert record["derived_metrics"]["ad_roas"] == 0.15
+    assert record["derived_metrics"]["roas"] == 4
+    assert "private-batch" not in json.dumps(context.to_dict(), allow_nan=False)
+    stock, = [signal for signal in context.diagnostic_signals if signal["code"] == "OUT_OF_STOCK"]
+    assert stock["group"] == {}
+    assert stock["evidence"]["country"] == "DE"
+    assert stock["evidence"]["snapshot_date"] == "2026-08-24"
+
+
+def test_all_excluded_is_not_analyzable() -> None:
     result = run_pipeline(
         csv_content(make_row(impressions=10, clicks=11)),
         filename="all-excluded.csv",
         group_by="sku",
     )
-    assert result.status is PipelineStatus.SUCCESS
-
-    context = build_insight_context(result)
-
-    assert context.analysis_scope == {
-        "group_dimensions": ["sku"],
-        "metric_group_count": 0,
-        "diagnostic_signal_count": 0,
-        "valid_rows": 0,
-        "excluded_rows": 1,
-        "warning_rows": 0,
-    }
-    assert context.metric_records == ()
-    assert context.diagnostic_signals == ()
-    json.dumps(context.to_dict(), allow_nan=False)
+    assert result.status is PipelineStatus.NO_VALID_ROWS
+    with pytest.raises(InsightContextError) as error:
+        build_insight_context(result)
+    assert error.value.code == PIPELINE_NOT_ANALYZABLE
 
 
 def test_validation_failed_is_not_analyzable() -> None:

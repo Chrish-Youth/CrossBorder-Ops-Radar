@@ -299,7 +299,8 @@ def test_supported_aggregation_levels(
     metrics = calculate_metrics(aggregation_fixture(), group_by=group_by)  # type: ignore[arg-type]
 
     assert len(metrics) == expected_rows
-    assert list(metrics.columns) == [*dimensions, *BASE_MEASURES, *DERIVED_METRICS]
+    extra = [] if "date" in dimensions else ["inventory_as_of"]
+    assert list(metrics.columns) == [*dimensions, *BASE_MEASURES, *DERIVED_METRICS, *extra]
 
 
 def test_output_order_is_deterministic_for_shuffled_input() -> None:
@@ -455,7 +456,8 @@ def test_empty_clean_dataframe_returns_stable_empty_schema(
     metrics = calculate_metrics(empty_clean, group_by=group_by)  # type: ignore[arg-type]
 
     assert metrics.empty
-    assert list(metrics.columns) == [*dimensions, *BASE_MEASURES, *DERIVED_METRICS]
+    extra = [] if "date" in dimensions else ["inventory_as_of"]
+    assert list(metrics.columns) == [*dimensions, *BASE_MEASURES, *DERIVED_METRICS, *extra]
     assert all(
         str(metrics[column].dtype) == "Int64"
         for column in ("impressions", "clicks", "orders", "units_sold", "refunds", "inventory")

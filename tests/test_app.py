@@ -329,6 +329,22 @@ def test_metrics_display_formats_values_without_mutating_source() -> None:
     pd.testing.assert_frame_equal(metrics, before)
 
 
+def test_threshold_rounding_is_consistent_in_metrics_diagnostics_and_excel() -> None:
+    result = run_pipeline(csv_content(make_row(sales=33.97, ad_spend=33.98)), filename="near.csv")
+    assert app.build_metrics_display(result.metrics).loc[0, "roas"] == "0.9997x"
+    diagnostics = app.build_diagnostics_display(result.diagnostics)
+    assert diagnostics.loc[0, "actual_value"] == "0.9997x"
+    assert diagnostics.loc[0, "threshold"] == "1.00x"
+    assert app.build_metrics_display(pd.DataFrame({"cvr": [0.019999]})).loc[0, "cvr"] == "1.9999%"
+    data = report_module.build_report_data(result)
+    workbook = load_workbook(BytesIO(report_module.generate_excel_report(data)))
+    for sheet, column in (("Metrics", "roas"), ("Diagnostics", "actual_value")):
+        headers = [cell.value for cell in workbook[sheet][1]]
+        cell = workbook[sheet][2][headers.index(column)]
+        assert cell.number_format == '0.0000"x"'
+        assert cell.value == pytest.approx(33.97 / 33.98)
+
+
 def test_diagnostics_display_preserves_all_rows_and_source_evidence() -> None:
     result = run_pipeline(SAMPLE_PATH, group_by="sku")
     assert result.diagnostics is not None
@@ -545,6 +561,67 @@ def test_xlsx_upload_runs_through_pipeline_without_ui_format_sniffing() -> None:
     assert at.session_state["pipeline_result"].metrics["sku"].tolist() == [
         "SKU-A"
     ]
+
+
+def test_empty_analysis_has_no_ai_or_clean_diagnosis_and_exports_issues() -> None:
+    at = upload_and_run("empty.csv", csv_content(make_row(sales=-1)))
+    assert not at.exception
+    assert at.session_state["pipeline_result"].status is PipelineStatus.NO_VALID_ROWS
+    assert ui.TEXT["no_valid_rows"] in [item.value for item in at.warning]
+    assert ui.TEXT["assumed_usd"] in [item.value for item in at.caption]
+    assert ui.TEXT["generate"] not in [button.label for button in at.button]
+    assert ui.TEXT["no_diagnostics"] not in [item.value for item in at.info]
+    assert ui.TEXT["diagnostics"] not in [item.value for item in at.subheader]
+    prepare_excel(at)
+    workbook = workbook_from_session(at)
+    assert workbook_summary_values(workbook)[("Pipeline", "Status")] == "NO_VALID_ROWS"
+    assert workbook["Validation Issues"]["B2"].value == "NEGATIVE_VALUE"
+
+
+def test_mixed_currency_blocks_analysis_but_exports_the_reason() -> None:
+    at = upload_and_run("mixed.csv", csv_content(
+        make_row(currency="USD"), make_row(country="DE", currency="EUR"),
+        columns=(*REQUIRED_COLUMNS, "currency"),
+    ))
+    assert not at.exception
+    assert at.session_state["pipeline_result"].status is PipelineStatus.VALIDATION_FAILED
+    assert at.dataframe[0].value["code"].tolist() == ["MIXED_CURRENCY"]
+    assert ui.TEXT["generate"] not in [button.label for button in at.button]
+    prepare_excel(at)
+    workbook = workbook_from_session(at)
+    assert ("Scope", "Currency") not in workbook_summary_values(workbook)
+    assert workbook["Validation Issues"]["B2"].value == "MIXED_CURRENCY"
+
+
+def test_ad_attribution_and_local_stock_are_consistent_in_ui_and_excel() -> None:
+    at = upload_and_run("sites.csv", csv_content(
+        make_row(currency="USD", ad_sales=15),
+        make_row(country="DE", currency="usd", ad_sales=5, inventory=0),
+        columns=(*REQUIRED_COLUMNS, "currency", "ad_sales"),
+    ))
+    assert not at.exception
+    assert ui.TEXT["verified_usd"] in [item.value for item in at.caption]
+    metrics, diagnostics = [item.value for item in at.dataframe]
+    assert metrics.loc[0, "ad_sales"] == "$20.00"
+    assert metrics.loc[0, "ad_roas"] == "0.20x"
+    assert metrics.loc[0, "roas"] == "4.00x"
+    assert diagnostics["code"].tolist() == ["LOW_AD_ROAS", "OUT_OF_STOCK"]
+    assert diagnostics.iloc[1]["stock_site"] == "Amazon / DE / SKU-A · 2026-08-24"
+    prepare_excel(at)
+    workbook = workbook_from_session(at)
+    summary = workbook_summary_values(workbook)
+    assert summary[("Scope", "Currency")] == "USD (validated)"
+    assert "MER" in summary[("Scope", "roas")]
+    assert "广告归因销售额" in summary[("Scope", "ad_roas")]
+    sheet = workbook["Metrics"]
+    cells = {label.value: cell for label, cell in zip(sheet[1], sheet[2])}
+    assert cells["ad_sales"].number_format == report_module.USD_FORMAT
+    assert cells["ad_roas"].number_format == report_module.ROAS_FORMAT
+    assert cells["ad_roas"].value == 0.2
+    headers, ad, stock = list(workbook["Diagnostics"].values)
+    assert ad[headers.index("metric")] == "ad_roas"
+    evidence = json.loads(stock[headers.index("evidence")])
+    assert evidence["country"] == "DE" and evidence["snapshot_date"] == "2026-08-24"
 
 
 def test_validation_failed_ui_hides_metrics_but_keeps_excel_download() -> None:

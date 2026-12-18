@@ -1,4 +1,4 @@
-"""Frozen V1 input data contract shared by loading and validation code."""
+"""Shared input fields and diagnostic defaults."""
 
 REQUIRED_COLUMNS: tuple[str, ...] = (
     "date",
@@ -22,6 +22,10 @@ BUSINESS_KEY_COLUMNS: tuple[str, ...] = (
     "country",
     "sku",
 )
+
+EXPORT_METADATA_COLUMNS = ("export_batch", "export_batch_id")
+OPTIONAL_COLUMNS = ("currency", "ad_sales", *EXPORT_METADATA_COLUMNS)
+INVENTORY_ENTITY_KEY = ("marketplace", "country", "sku")
 
 STRING_COLUMNS: tuple[str, ...] = (
     "marketplace",
@@ -62,6 +66,7 @@ LOW_CVR = "LOW_CVR"
 CLICKS_WITHOUT_ORDERS = "CLICKS_WITHOUT_ORDERS"
 SPEND_WITHOUT_ORDERS = "SPEND_WITHOUT_ORDERS"
 LOW_ROAS = "LOW_ROAS"
+LOW_AD_ROAS = "LOW_AD_ROAS"
 HIGH_REFUND_RATE = "HIGH_REFUND_RATE"
 OUT_OF_STOCK = "OUT_OF_STOCK"
 
@@ -71,6 +76,7 @@ DIAGNOSTIC_RULE_ORDER: tuple[str, ...] = (
     CLICKS_WITHOUT_ORDERS,
     SPEND_WITHOUT_ORDERS,
     LOW_ROAS,
+    LOW_AD_ROAS,
     HIGH_REFUND_RATE,
     OUT_OF_STOCK,
 )

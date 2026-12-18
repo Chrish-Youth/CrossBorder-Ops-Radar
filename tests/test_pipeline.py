@@ -14,6 +14,7 @@ from src.config import (
     CLICKS_WITHOUT_ORDERS,
     HIGH_IMPRESSIONS_LOW_CTR,
     HIGH_REFUND_RATE,
+    LOW_AD_ROAS,
     LOW_CVR,
     LOW_ROAS,
     OUT_OF_STOCK,
@@ -147,6 +148,133 @@ def test_unambiguous_header_correction_is_reported_without_counting_a_data_row(
     ]
 
 
+@pytest.mark.parametrize("extension", ["csv", "xlsx"])
+@pytest.mark.parametrize(("codes", "fatal"), [
+    ([" usd ", "USD"], None),
+    (["USD", "EUR"], "MIXED_CURRENCY"),
+    (["cny", "CNY"], "UNSUPPORTED_CURRENCY"),
+    (["USD", ""], "MISSING_CURRENCY"),
+])
+def test_currency_is_checked_before_excluding_invalid_rows(extension, codes, fatal):
+    frame = pd.DataFrame([make_row(), make_row(sku="B", sales=-1)])
+    frame[" Currency "] = codes
+    result = run_pipeline(file_with_headers(frame, extension), filename=f"upload.{extension}")
+    if fatal:
+        assert result.status is PipelineStatus.VALIDATION_FAILED
+        assert [e.code for e in result.validation.report.fatal_errors] == [fatal]
+        assert result.validation.report.excluded_rows == 2
+        assert result.metrics is None and result.diagnostics is None
+    else:
+        assert result.status is PipelineStatus.SUCCESS
+        assert result.validation.clean_data["currency"].tolist() == ["USD"]
+        assert result.metrics.loc[0, "sales"] == 200
+
+
+@pytest.mark.parametrize("sales", [33.97, 33.98, 33.99])
+def test_decimal_totals_do_not_trigger_a_false_alert_at_break_even(sales):
+    result = run_pipeline(csv_content(
+        make_row(sales=sales, ad_spend=19.51),
+        make_row(date="2026-08-25", sales=0, ad_spend=14.47),
+    ), filename="amounts.csv")
+    row = result.metrics.iloc[0]
+    assert row["ad_spend"] == 33.98
+    assert row["roas"] == sales / 33.98
+    assert result.diagnostics["code"].tolist() == ([LOW_ROAS] if sales < 33.98 else [])
+    assert "ad_roas" not in result.metrics
+
+
+@pytest.mark.parametrize("invalid", ["", "bad", -1, "inf"])
+def test_attribution_is_all_or_nothing_per_group_and_zero_is_valid(invalid):
+    result = run_pipeline(csv_content(
+        make_row(sku="A", ad_sales=0),
+        make_row(sku="B", sales=20, ad_sales=10),
+        make_row(sku="B", date="2026-08-25", sales=20, ad_sales=invalid),
+        make_row(sku="C", ad_sales=20, ad_spend=0),
+        columns=(*REQUIRED_COLUMNS, "ad_sales"),
+    ), filename="ads.csv", group_by="sku")
+    assert result.validation.report.valid_rows == 4
+    assert [w.code for w in result.validation.report.warnings] == ["INCOMPLETE_AD_SALES"]
+    metrics = result.metrics.set_index("sku")
+    assert metrics.at["A", "roas"] == 4 and metrics.at["A", "ad_roas"] == 0
+    assert pd.isna(metrics.at["B", "ad_sales"]) and pd.isna(metrics.at["B", "ad_roas"])
+    assert metrics.at["B", "roas"] == 0.4
+    assert pd.isna(metrics.at["C", "ad_roas"])
+    assert result.diagnostics[["sku", "code"]].values.tolist() == [
+        ["A", LOW_AD_ROAS], ["B", LOW_ROAS],
+    ]
+
+
+@pytest.mark.parametrize("group", [None, "sku", "marketplace", ["marketplace", "country", "sku"]])
+def test_local_stockout_survives_aggregation_and_uses_latest_valid_snapshot(group):
+    result = run_pipeline(csv_content(
+        make_row(inventory=35),
+        make_row(country="DE", date="2026-08-26", inventory=20, sales=-1),
+        make_row(country="DE", date="2026-08-25", inventory=0, units_sold=0, orders=0, sales=0),
+        make_row(country="DE", inventory=50),
+        make_row(country="FR", inventory=0, units_sold=0, orders=0, sales=0),
+    ), filename="sites.csv", group_by=group)
+    assert result.metrics["inventory"].sum() == 35
+    if len(result.metrics) == 1:
+        assert result.metrics.loc[0, "inventory_as_of"] == "2026-08-24 – 2026-08-25"
+    else:
+        assert result.metrics.set_index("country").at["DE", "inventory_as_of"] == "2026-08-25"
+    signals = result.diagnostics.loc[result.diagnostics["code"] == OUT_OF_STOCK]
+    assert signals["actual_value"].tolist() == [0]
+    assert signals.iloc[0]["evidence"] == {
+        "marketplace": "Amazon", "country": "DE", "sku": "SKU-A",
+        "snapshot_date": "2026-08-25", "units_sold": 10, "minimum_units_sold": 1,
+    }
+    assert [(w.code, w.row) for w in result.validation.report.warnings] == [("STALE_INVENTORY", 4)]
+
+
+def test_replenished_stock_only_triggers_on_the_affected_day():
+    content = csv_content(
+        make_row(inventory=0), make_row(country="DE", inventory=0),
+        make_row(date="2026-08-25", inventory=5),
+        make_row(date="2026-08-25", country="DE", inventory=7),
+    )
+    overall = run_pipeline(content, filename="stock.csv")
+    assert overall.diagnostics.empty
+    daily = run_pipeline(content, filename="stock.csv", group_by="date")
+    assert daily.diagnostics["code"].tolist() == [OUT_OF_STOCK, OUT_OF_STOCK]
+    assert [item["country"] for item in daily.diagnostics["evidence"]] == ["DE", "US"]
+    assert daily.diagnostics["date"].astype(str).tolist() == ["2026-08-24"] * 2
+
+
+def test_business_relationship_warnings_preserve_rows_and_respect_localized_names():
+    result = run_pipeline(csv_content(
+        make_row(country=" us ", units_sold=0, orders=0, impressions=0, clicks=0),
+        make_row(date="2026-08-25", product_name="Renamed", units_sold=0),
+        make_row(country="DE", product_name="Lokaler Name"),
+    ), filename="review.csv", group_by="country")
+    assert result.validation.report.valid_rows == 3
+    assert result.metrics.set_index("country").at["US", "sales"] == 400
+    assert {(w.code, w.row) for w in result.validation.report.warnings} == {
+        ("NORMALIZED_COUNTRY", 2), ("INCONSISTENT_PRODUCT_NAME", 2),
+        ("INCONSISTENT_PRODUCT_NAME", 3), ("SALES_WITHOUT_ORDERS", 2),
+        ("SALES_WITHOUT_UNITS", 2), ("SALES_WITHOUT_UNITS", 3),
+        ("ORDERS_WITHOUT_UNITS", 3), ("SPEND_WITHOUT_TRAFFIC", 2),
+    }
+
+
+@pytest.mark.parametrize("extra", [None, {"warehouse": "W2"}, {"sales": "200.000000000000001"}])
+def test_normalized_duplicates_ignore_export_metadata_but_keep_business_conflicts(extra):
+    first = make_row(warehouse="W1", export_batch="one", sales="200.00")
+    second = dict(first, export_batch="two", sales="200", clicks="100.0", sku=" SKU-A ")
+    rows = [first, second]
+    if extra:
+        rows.append(dict(first, **extra))
+    result = run_pipeline(csv_content(*rows, columns=tuple(first)), filename="batches.csv")
+    assert [w.code for w in result.validation.report.warnings] == ["NORMALIZED_DUPLICATE"]
+    if extra:
+        assert result.status is PipelineStatus.NO_VALID_ROWS
+        assert result.validation.report.excluded_rows == 3
+        assert [e.code for e in result.validation.report.errors] == ["BUSINESS_KEY_CONFLICT"] * 2
+    else:
+        assert result.metrics.loc[0, "sales"] == 200
+        assert result.validation.clean_data["export_batch"].tolist() == ["one"]
+
+
 def test_execution_order_and_stage_results_are_passed_by_identity(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -185,9 +313,10 @@ def test_execution_order_and_stage_results_are_passed_by_identity(
         assert group_by is requested_group_by
         return metrics
 
-    def fake_diagnostics(dataframe: pd.DataFrame) -> pd.DataFrame:
+    def fake_diagnostics(dataframe: pd.DataFrame, *, clean_data: pd.DataFrame) -> pd.DataFrame:
         events.append("diagnostics")
         assert dataframe is metrics
+        assert clean_data is clean
         return diagnostics
 
     monkeypatch.setattr(pipeline_module, "load_file", fake_load_file)
@@ -273,7 +402,7 @@ def test_invalid_diagnostics_result_raises_pipeline_error(
     monkeypatch.setattr(
         pipeline_module,
         "diagnose_metrics",
-        lambda _dataframe: None,
+        lambda _dataframe, *, clean_data: None,
     )
 
     with pytest.raises(PipelineError) as exc_info:
@@ -335,7 +464,7 @@ def test_diagnostics_failure_propagates_without_partial_success(
 ) -> None:
     failure = DiagnosticsError("TEST_DIAGNOSTICS_FAILURE", "diagnostics failed")
 
-    def fail_diagnostics(dataframe: pd.DataFrame) -> None:
+    def fail_diagnostics(dataframe: pd.DataFrame, *, clean_data: pd.DataFrame) -> None:
         raise failure
 
     monkeypatch.setattr(pipeline_module, "diagnose_metrics", fail_diagnostics)
@@ -476,7 +605,7 @@ def test_validation_warnings_are_retained_and_continue_pipeline() -> None:
     assert result.diagnostics["code"].tolist() == [HIGH_REFUND_RATE]
 
 
-def test_all_rows_excluded_without_fatal_returns_successful_empty_results() -> None:
+def test_all_rows_excluded_without_fatal_returns_no_valid_rows_with_typed_tables() -> None:
     invalid = make_row(impressions=10, clicks=11)
 
     result = run_pipeline(
@@ -485,7 +614,7 @@ def test_all_rows_excluded_without_fatal_returns_successful_empty_results() -> N
         group_by="sku",
     )
 
-    assert result.status is PipelineStatus.SUCCESS
+    assert result.status is PipelineStatus.NO_VALID_ROWS
     assert not result.validation.report.has_fatal_errors
     assert result.validation.report.valid_rows == 0
     assert result.validation.report.excluded_rows == 1
@@ -495,6 +624,7 @@ def test_all_rows_excluded_without_fatal_returns_successful_empty_results() -> N
         "sku",
         *BASE_MEASURES,
         *DERIVED_METRICS,
+        "inventory_as_of",
     ]
     assert result.metrics["sku"].dtype == result.validation.clean_data["sku"].dtype
     assert all(

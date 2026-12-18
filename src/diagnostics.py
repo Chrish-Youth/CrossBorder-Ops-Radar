@@ -27,6 +27,8 @@ from src.config import (
     DIAGNOSTIC_SEVERITY_WARNING,
     HIGH_IMPRESSIONS_LOW_CTR,
     HIGH_REFUND_RATE,
+    INVENTORY_ENTITY_KEY,
+    LOW_AD_ROAS,
     LOW_CVR,
     LOW_ROAS,
     OUT_OF_STOCK,
@@ -69,7 +71,7 @@ class DiagnosticIssue:
     metric: str
     actual_value: int | float
     threshold: int | float
-    evidence: dict[str, int | float]
+    evidence: dict[str, Any]
     message: str
 
     def to_record(self) -> dict[str, Any]:
@@ -96,6 +98,7 @@ class _DiagnosticValues:
     ctr: float | None
     cvr: float | None
     roas: float | None
+    ad_roas: float | None
     refund_rate: float | None
 
 
@@ -154,6 +157,7 @@ def _read_values(row: dict[str, Any]) -> _DiagnosticValues:
         ctr=_number_value(row, "ctr", allow_nan=True),
         cvr=_number_value(row, "cvr", allow_nan=True),
         roas=_number_value(row, "roas", allow_nan=True),
+        ad_roas=_number_value(row, "ad_roas", allow_nan=True) if "ad_roas" in row else None,
         refund_rate=_number_value(row, "refund_rate", allow_nan=True),
     )
 
@@ -164,7 +168,7 @@ def _issue(
     metric: str,
     actual_value: int | float,
     threshold: int | float,
-    evidence: dict[str, int | float],
+    evidence: dict[str, Any],
     message: str,
 ) -> DiagnosticIssue:
     return DiagnosticIssue(
@@ -219,7 +223,7 @@ def _check_low_cvr(
             "clicks": values.clicks,
             "minimum_clicks": DEMO_MIN_CLICKS_FOR_LOW_CVR,
         },
-        "CVR 低于 Demo 默认阈值，且点击量达到最小样本要求。",
+        "SKU 关联订单数与点击量之比低于演示阈值，订单可能包含自然单。",
     )
 
 
@@ -274,7 +278,7 @@ def _check_low_roas(
     context: dict[str, Any],
     values: _DiagnosticValues,
 ) -> DiagnosticIssue | None:
-    if values.ad_spend <= DEMO_POSITIVE_AD_SPEND_FLOOR:
+    if values.ad_roas is not None or values.ad_spend <= DEMO_POSITIVE_AD_SPEND_FLOOR:
         return None
     if values.roas is None or values.roas >= DEMO_LOW_ROAS_THRESHOLD:
         return None
@@ -285,7 +289,22 @@ def _check_low_roas(
         values.roas,
         DEMO_LOW_ROAS_THRESHOLD,
         {"ad_spend": values.ad_spend},
-        "ROAS 低于 Demo 默认阈值，且广告花费大于 0。",
+        "综合投产比（总销售额 ÷ 广告花费）低于演示阈值，需核查销售与投放数据。",
+    )
+
+
+def _check_low_ad_roas(
+    context: dict[str, Any],
+    values: _DiagnosticValues,
+) -> DiagnosticIssue | None:
+    if values.ad_spend <= DEMO_POSITIVE_AD_SPEND_FLOOR:
+        return None
+    if values.ad_roas is None or values.ad_roas >= DEMO_LOW_ROAS_THRESHOLD:
+        return None
+    return _issue(
+        context, LOW_AD_ROAS, "ad_roas", values.ad_roas, DEMO_LOW_ROAS_THRESHOLD,
+        {"ad_spend": values.ad_spend},
+        "广告归因销售额与广告花费之比（ROAS）低于演示阈值。",
     )
 
 
@@ -310,7 +329,7 @@ def _check_high_refund_rate(
             "orders": values.orders,
             "minimum_orders": DEMO_MIN_ORDERS_FOR_HIGH_REFUND_RATE,
         },
-        "退款率高于 Demo 默认阈值，且订单量达到最小样本要求。",
+        "期间退款订单比偏高，退款可能涉及历史订单，请核查原订单周期。",
     )
 
 
@@ -347,6 +366,7 @@ _RULES_BY_CODE: dict[str, RuleFunction] = {
     CLICKS_WITHOUT_ORDERS: _check_clicks_without_orders,
     SPEND_WITHOUT_ORDERS: _check_spend_without_orders,
     LOW_ROAS: _check_low_roas,
+    LOW_AD_ROAS: _check_low_ad_roas,
     HIGH_REFUND_RATE: _check_high_refund_rate,
     OUT_OF_STOCK: _check_out_of_stock,
 }
@@ -408,7 +428,39 @@ def _build_result(
     return result.loc[:, output_columns]
 
 
-def _diagnose_metrics(dataframe: pd.DataFrame) -> pd.DataFrame:
+def _site_stockouts(
+    clean_data: pd.DataFrame, dimensions: tuple[str, ...],
+) -> dict[tuple[Any, ...], list[DiagnosticIssue]]:
+    """Evaluate availability per site before projecting alerts to the selected grain."""
+    if not clean_data["inventory"].eq(0).any():
+        return {}
+    stock = clean_data[[*INVENTORY_ENTITY_KEY, "date", "units_sold", "inventory"]].copy()
+    if "date" not in dimensions:
+        keys = list(INVENTORY_ENTITY_KEY)
+        stock["units_sold"] = stock.groupby(keys, sort=False)["units_sold"].transform("sum")
+        stock = stock.sort_values("date").drop_duplicates(keys, keep="last")
+    affected = stock.loc[
+        stock["inventory"].eq(DEMO_OUT_OF_STOCK_INVENTORY)
+        & stock["units_sold"].ge(DEMO_MIN_UNITS_SOLD_FOR_STOCKOUT)
+    ].sort_values([*INVENTORY_ENTITY_KEY, "date"])
+    alerts: dict[tuple[Any, ...], list[DiagnosticIssue]] = {}
+    for site in affected.to_dict("records"):
+        context = {dimension: site[dimension] for dimension in dimensions}
+        evidence = {key: site[key] for key in INVENTORY_ENTITY_KEY}
+        evidence.update(
+            snapshot_date=site["date"].isoformat(),
+            units_sold=int(site["units_sold"]),
+            minimum_units_sold=DEMO_MIN_UNITS_SOLD_FOR_STOCKOUT,
+        )
+        alerts.setdefault(tuple(context.values()), []).append(_issue(
+            context, OUT_OF_STOCK, "inventory", int(site["inventory"]),
+            DEMO_OUT_OF_STOCK_INVENTORY, evidence,
+            "该站点 SKU 的最新有效库存为零，且分析期内有销量，详见站点及快照日期。",
+        ))
+    return alerts
+
+
+def _diagnose_metrics(dataframe: pd.DataFrame, clean_data: pd.DataFrame | None) -> pd.DataFrame:
     _ensure_input_columns(dataframe)
     dimensions = _dimension_columns(dataframe)
     if dataframe.empty:
@@ -416,19 +468,27 @@ def _diagnose_metrics(dataframe: pd.DataFrame) -> pd.DataFrame:
 
     issues: list[DiagnosticIssue] = []
     columns = [*dimensions, *DIAGNOSTIC_INPUT_COLUMNS]
+    if "ad_roas" in dataframe:
+        columns.append("ad_roas")
+    stockouts = _site_stockouts(clean_data, dimensions) if clean_data is not None else None
     for items in dataframe[columns].itertuples(index=False, name=None):
         row = dict(zip(columns, items))
         context = {dimension: row[dimension] for dimension in dimensions}
         values = _read_values(row)
         for code in DIAGNOSTIC_RULE_ORDER:
+            if code == OUT_OF_STOCK and stockouts is not None:
+                issues.extend(stockouts.get(tuple(context.values()), ()))
+                continue
             issue = _RULES_BY_CODE[code](context, values)
             if issue is not None:
                 issues.append(issue)
     return _build_result(dataframe, dimensions, issues)
 
 
-def diagnose_metrics(dataframe: pd.DataFrame) -> pd.DataFrame:
-    """Return one deterministic output row per triggered diagnostic rule."""
+def diagnose_metrics(
+    dataframe: pd.DataFrame, *, clean_data: pd.DataFrame | None = None,
+) -> pd.DataFrame:
+    """Diagnose groups, using site-level stock when source rows are available."""
 
     if not isinstance(dataframe, pd.DataFrame):
         raise DiagnosticsError(
@@ -437,7 +497,7 @@ def diagnose_metrics(dataframe: pd.DataFrame) -> pd.DataFrame:
         )
 
     try:
-        return _diagnose_metrics(dataframe)
+        return _diagnose_metrics(dataframe, clean_data)
     except DiagnosticsError:
         raise
     except (TypeError, ValueError, OverflowError) as exc:

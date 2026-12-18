@@ -151,6 +151,14 @@ those contract or source values.
 
 When analysis_scope.overall is present, use it for whole-period totals. State
 the detail coverage in the summary and never generalize from the selected groups.
+
+roas is the legacy field for total sales / ad_spend (MER). Only ad_roas uses
+ad-attributed sales (ad_sales). If it is absent or null, attribution is unknown.
+Orders are summed across SKUs, may overlap and may include organic orders.
+cvr, aov and cpa use these counts. refund_rate compares period refunds with
+period orders and may include refunds of older orders. OUT_OF_STOCK applies
+only to the site and SKU in evidence on snapshot_date, even if group stock is positive.
+inventory_as_of gives the date or range of latest valid snapshots across sites.
 """.strip()
 
 

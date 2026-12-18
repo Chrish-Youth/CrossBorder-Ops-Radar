@@ -286,10 +286,13 @@ def test_sample_prompt_api_and_versions(sample_context: InsightContext) -> None:
     assert prompt.user_prompt
 
 
-def test_historical_prompt_v1_is_byte_frozen(
-    sample_context: InsightContext,
-) -> None:
-    prompt = build_insight_prompt_v1(sample_context)
+def test_historical_prompt_v1_is_byte_frozen() -> None:
+    # Keep the original input from 7bd6e73 independent of live diagnostic rules.
+    path = Path(__file__).parent / "fixtures" / "insight_context_v1.json"
+    data = json.loads(path.read_text(encoding="utf-8"))
+    for key in ("metric_records", "diagnostic_signals", "limitations"):
+        data[key] = tuple(data[key])
+    prompt = build_insight_prompt_v1(InsightContext(**data))
 
     assert prompt.version == "1"
     assert '"version": "1"' in prompt.user_prompt
@@ -311,6 +314,8 @@ def test_prompt_v2_owns_language_policy_once_and_preserves_contract_rules(
     system = prompt.system_prompt
 
     assert "Simplified Chinese" in system
+    assert "total sales / ad_spend (MER)" in system
+    assert "ad_roas" in system and "snapshot_date" in system
     assert "Every individual\nnarrative string must contain at least one Han character" in system
     assert "可能、或许或有待核实" in system
     assert "Keep JSON keys" in system

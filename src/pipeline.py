@@ -20,9 +20,10 @@ _StageResult = TypeVar("_StageResult")
 
 
 class PipelineStatus(StrEnum):
-    """Stable V1 outcomes returned without replacing downstream exceptions."""
+    """Distinguish missing usable records from an analysis with no alerts."""
 
     SUCCESS = "SUCCESS"
+    NO_VALID_ROWS = "NO_VALID_ROWS"
     VALIDATION_FAILED = "VALIDATION_FAILED"
 
 
@@ -103,13 +104,13 @@ def run_pipeline(
         producer="calculate_metrics",
     )
     diagnostics = _assert_stage_result(
-        diagnose_metrics(metrics),
+        diagnose_metrics(metrics, clean_data=validation.clean_data),
         pd.DataFrame,
         stage="diagnostics",
         producer="diagnose_metrics",
     )
     return PipelineResult(
-        status=PipelineStatus.SUCCESS,
+        status=PipelineStatus.SUCCESS if validation.report.valid_rows else PipelineStatus.NO_VALID_ROWS,
         validation=validation,
         metrics=metrics,
         diagnostics=diagnostics,

@@ -19,6 +19,12 @@ from openpyxl.styles import Alignment, Font, PatternFill
 from openpyxl.utils import get_column_letter
 from openpyxl.worksheet.worksheet import Worksheet
 
+from src.config import (
+    DEMO_HIGH_REFUND_RATE_THRESHOLD,
+    DEMO_LOW_CTR_THRESHOLD,
+    DEMO_LOW_CVR_THRESHOLD,
+    DEMO_LOW_ROAS_THRESHOLD,
+)
 from src.pipeline import PipelineResult, PipelineStatus
 from src.validator import ValidationResult
 
@@ -48,7 +54,7 @@ COUNT_COLUMNS: frozenset[str] = frozenset(
     {"impressions", "clicks", "orders", "units_sold", "refunds", "inventory"}
 )
 USD_COLUMNS: frozenset[str] = frozenset(
-    {"sales", "ad_spend", "gmv", "aov", "cpc", "cpa"}
+    {"sales", "ad_spend", "ad_sales", "gmv", "aov", "cpc", "cpa"}
 )
 PERCENTAGE_COLUMNS: frozenset[str] = frozenset({"ctr", "cvr", "refund_rate"})
 
@@ -56,6 +62,13 @@ COUNT_FORMAT = "#,##0"
 USD_FORMAT = "$#,##0.00"
 PERCENTAGE_FORMAT = "0.00%"
 ROAS_FORMAT = '0.00"x"'
+_RATIO_THRESHOLDS = {
+    "roas": DEMO_LOW_ROAS_THRESHOLD,
+    "ad_roas": DEMO_LOW_ROAS_THRESHOLD,
+    "ctr": DEMO_LOW_CTR_THRESHOLD,
+    "cvr": DEMO_LOW_CVR_THRESHOLD,
+    "refund_rate": DEMO_HIGH_REFUND_RATE_THRESHOLD,
+}
 DATE_FORMAT = "yyyy-mm-dd"
 VALIDATION_FAILED_MESSAGE = "Not generated because validation failed."
 EXCEL_MAX_CELL_TEXT_LENGTH = 32_767
@@ -68,7 +81,7 @@ _HEADER_FONT = Font(color="FFFFFF", bold=True)
 _NOTE_FILL = PatternFill(fill_type="solid", fgColor="D9EAF7")
 _MIN_COLUMN_WIDTH = 8
 _MAX_COLUMN_WIDTH = 50
-_LONG_TEXT_COLUMNS: frozenset[str] = frozenset({"message", "evidence"})
+_LONG_TEXT_COLUMNS: frozenset[str] = frozenset({"message", "evidence", "Value"})
 _EXCEL_NATIVE_DATE_MIN = date(1900, 1, 1)
 _EXCEL_NATIVE_DATE_MAX = date(9999, 12, 31)
 _EXCEL_EXACT_INTEGER_MAX = 2**53 - 1
@@ -116,14 +129,20 @@ def _validate_pipeline_result(pipeline_result: object) -> PipelineResult:
             INVALID_REPORT_INPUT,
             "PipelineResult 包含无效的 status 或 validation。",
         )
-    if pipeline_result.status is PipelineStatus.SUCCESS:
+    if pipeline_result.status in (PipelineStatus.SUCCESS, PipelineStatus.NO_VALID_ROWS):
         if not isinstance(pipeline_result.metrics, pd.DataFrame) or not isinstance(
             pipeline_result.diagnostics, pd.DataFrame
         ):
             raise ReportError(
                 INVALID_REPORT_INPUT,
-                "SUCCESS PipelineResult 必须包含 Metrics 和 Diagnostics DataFrame。",
+                "通过文件校验的结果必须包含 Metrics 和 Diagnostics DataFrame。",
             )
+        if pipeline_result.status is PipelineStatus.NO_VALID_ROWS and (
+            pipeline_result.validation.report.valid_rows
+            or not pipeline_result.metrics.empty
+            or not pipeline_result.diagnostics.empty
+        ):
+            raise ReportError(INVALID_REPORT_INPUT, "无有效行时不能包含分析数据。")
     elif pipeline_result.metrics is not None or pipeline_result.diagnostics is not None:
         raise ReportError(
             INVALID_REPORT_INPUT,
@@ -177,6 +196,20 @@ def _summary_dataframe(pipeline_result: PipelineResult) -> pd.DataFrame:
         {"Section": "Metrics", "Item": "Metrics Groups", "Value": 0 if metrics is None else len(metrics)},
         {"Section": "Diagnostics", "Item": "Diagnostic Issues", "Value": 0 if diagnostics is None else len(diagnostics)},
     ]
+    if metrics is not None:
+        definitions = {
+            "Currency": "USD (validated)" if "currency" in pipeline_result.validation.clean_data else "USD (assumed)",
+            "roas": "综合投产比 MER = 总销售额 ÷ 广告花费。沿用旧字段名。",
+            "orders": "SKU 关联订单数之和，可能含自然订单。一单含多个 SKU 时可能重复计数。",
+            "cvr / aov / cpa": "关联订单数 ÷ 点击量、销售额 ÷ 关联订单数、广告花费 ÷ 关联订单数。",
+            "refund_rate": "期间退款订单数 ÷ 期间关联订单数。退款可能来自历史订单。",
+            "inventory": "按平台、国家和 SKU 取最新有效库存。按日分组时只取当日。断货位置见 Diagnostics 的 evidence。",
+        }
+        if "inventory_as_of" in metrics:
+            definitions["inventory_as_of"] = "各站点 SKU 的最新有效库存日期。日期不一致时显示范围，较早的库存可能过期。"
+        if "ad_roas" in metrics:
+            definitions["ad_roas"] = "广告归因销售额 ÷ 广告花费。归因数据不完整时留空。"
+        rows.extend({"Section": "Scope", "Item": key, "Value": value} for key, value in definitions.items())
     _append_code_counts(
         rows,
         section="Validation Code Counts",
@@ -583,27 +616,40 @@ def _apply_date_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> None:
                 cell.number_format = DATE_FORMAT
 
 
+def ratio_decimals(metric: str, value: float) -> int:
+    """Avoid displaying unequal values as equal to a diagnostic threshold."""
+    threshold = _RATIO_THRESHOLDS.get(metric)
+    if threshold is None or value == threshold:
+        return 2
+    offset = 2 if metric in PERCENTAGE_COLUMNS else 0
+    for places in (2, 4, 6, 8, 10, 12):
+        if round(value, places + offset) != threshold:
+            return places
+    return 14
+
+
+def _format_metric_cell(cell: Cell, metric: str, number_format: str) -> None:
+    if metric in _RATIO_THRESHOLDS and isinstance(cell.value, (int, float)):
+        places = ratio_decimals(metric, cell.value)
+        if places > 2:
+            number_format = number_format.replace("0.00", "0." + "0" * places)
+    cell.number_format = number_format
+
+
 def _apply_metrics_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> None:
     for column_index, column_name in enumerate(dataframe.columns, start=1):
-        if column_name in COUNT_COLUMNS:
-            number_format = COUNT_FORMAT
-        elif column_name in USD_COLUMNS:
-            number_format = USD_FORMAT
-        elif column_name in PERCENTAGE_COLUMNS:
-            number_format = PERCENTAGE_FORMAT
-        elif column_name == "roas":
-            number_format = ROAS_FORMAT
-        else:
+        number_format = _metric_number_format(column_name)
+        if number_format is None:
             continue
         for row_index in range(2, worksheet.max_row + 1):
             cell = worksheet.cell(row=row_index, column=column_index)
-            cell.number_format = number_format
+            _format_metric_cell(cell, column_name, number_format)
 
 
-def _diagnostic_number_format(metric: Any) -> str | None:
+def _metric_number_format(metric: Any) -> str | None:
     if metric in PERCENTAGE_COLUMNS:
         return PERCENTAGE_FORMAT
-    if metric == "roas":
+    if metric in ("roas", "ad_roas"):
         return ROAS_FORMAT
     if metric in COUNT_COLUMNS:
         return COUNT_FORMAT
@@ -628,15 +674,12 @@ def _apply_diagnostics_formats(
         if (position := columns.get(name)) is not None
     ]
     for row_index in range(2, worksheet.max_row + 1):
-        number_format = _diagnostic_number_format(
-            worksheet.cell(row=row_index, column=metric_column).value
-        )
+        metric = worksheet.cell(row=row_index, column=metric_column).value
+        number_format = _metric_number_format(metric)
         if number_format is None:
             continue
         for column_index in formatted_columns:
-            worksheet.cell(row=row_index, column=column_index).number_format = (
-                number_format
-            )
+            _format_metric_cell(worksheet.cell(row=row_index, column=column_index), metric, number_format)
 
 
 def _apply_summary_formats(worksheet: Worksheet, dataframe: pd.DataFrame) -> None:

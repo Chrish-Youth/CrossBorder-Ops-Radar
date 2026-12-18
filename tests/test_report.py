@@ -460,7 +460,7 @@ def test_validation_failed_still_exports_four_sheets_with_reason() -> None:
     assert workbook["Diagnostics"]["A1"].value == VALIDATION_FAILED_MESSAGE
 
 
-def test_all_rows_excluded_success_exports_empty_tables_not_failure_message() -> None:
+def test_all_rows_excluded_exports_no_valid_rows_status_and_empty_tables() -> None:
     result = run_pipeline(
         csv_content(make_row(impressions=10, clicks=11)),
         filename="all-excluded.csv",
@@ -468,7 +468,8 @@ def test_all_rows_excluded_success_exports_empty_tables_not_failure_message() ->
     )
     report_data, _, workbook = workbook_for(result)
 
-    assert result.status is PipelineStatus.SUCCESS
+    assert result.status is PipelineStatus.NO_VALID_ROWS
+    assert summary_values(report_data)[("Pipeline", "Status")] == "NO_VALID_ROWS"
     assert summary_values(report_data)[("Validation", "Valid Rows")] == 0
     assert report_data.metrics is not None and report_data.metrics.empty
     assert report_data.diagnostics is not None and report_data.diagnostics.empty
@@ -476,6 +477,7 @@ def test_all_rows_excluded_success_exports_empty_tables_not_failure_message() ->
         "sku",
         *BASE_MEASURES,
         *DERIVED_METRICS,
+        "inventory_as_of",
     ]
     assert workbook["Metrics"].max_row == 1
     assert [cell.value for cell in workbook["Diagnostics"][1]] == [

@@ -251,10 +251,10 @@ def _validate_input(
         raise _invalid_input(
             "PipelineResult 包含无效的 status 或 validation。"
         )
-    if pipeline_result.status is PipelineStatus.VALIDATION_FAILED:
+    if pipeline_result.status in (PipelineStatus.VALIDATION_FAILED, PipelineStatus.NO_VALID_ROWS):
         raise InsightContextError(
             PIPELINE_NOT_ANALYZABLE,
-            "VALIDATION_FAILED 没有可供业务 Insight 使用的 Metrics 和 Diagnostics。",
+            f"{pipeline_result.status.value} 没有可供 AI 洞察使用的有效数据。",
         )
     if pipeline_result.status is not PipelineStatus.SUCCESS:
         raise _invalid_input("PipelineResult 包含不支持的 status。")
@@ -340,13 +340,13 @@ def _metric_record(
             column: _normalize_value(
                 metrics[column].iloc[position], path=f"{path}.base_measures.{column}",
             )
-            for column in BASE_MEASURES
+            for column in (*BASE_MEASURES, "ad_sales", "inventory_as_of") if column in metrics
         },
         "derived_metrics": {
             column: _normalize_value(
                 metrics[column].iloc[position], path=f"{path}.derived_metrics.{column}",
             )
-            for column in DERIVED_METRICS
+            for column in (*DERIVED_METRICS, "ad_roas") if column in metrics
         },
     }
 

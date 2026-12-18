@@ -1,15 +1,16 @@
-"""Aggregate validated ecommerce data and calculate the frozen V1 metrics."""
+"""Aggregate daily ecommerce data and calculate ratios from group totals."""
 
 from __future__ import annotations
 
 from collections.abc import Sequence
-from math import fsum, isfinite, nan
+from decimal import Decimal
+from math import isfinite, nan
 from operator import index
 from typing import Any
 
 import pandas as pd
 
-from src.config import COUNT_MAX_VALUE
+from src.config import COUNT_MAX_VALUE, INVENTORY_ENTITY_KEY
 
 GROUP_DIMENSIONS: tuple[str, ...] = (
     "date",
@@ -54,12 +55,6 @@ DERIVED_METRICS: tuple[str, ...] = (
 )
 
 RATIO_METRICS: tuple[str, ...] = DERIVED_METRICS[:-1]
-
-INVENTORY_ENTITY_KEY: tuple[str, ...] = (
-    "marketplace",
-    "country",
-    "sku",
-)
 
 METRIC_INPUT_COLUMNS: tuple[str, ...] = (
     *GROUP_DIMENSIONS,
@@ -219,10 +214,12 @@ def _sum_money_field(
     field_name: str,
     group_key: tuple[Any, ...],
 ) -> float:
-    values: list[float] = []
+    total = Decimal(0)
     series = columns[field_name]
     for position in positions:
         value = series[position]
+        if field_name == "ad_sales" and pd.isna(value):
+            return nan
         try:
             parsed = float(value)
         except (TypeError, ValueError) as exc:
@@ -235,21 +232,16 @@ def _sum_money_field(
                 "INVALID_METRIC_INPUT_VALUE",
                 f"字段 {field_name} 不是有限金额值。",
             )
-        values.append(parsed)
+        # Add decimal amounts before converting the total to the public float dtype.
+        total += Decimal(str(parsed))
 
-    try:
-        total = fsum(values)
-    except OverflowError as exc:
-        raise MetricsCalculationError(
-            "MONEY_AGGREGATION_OVERFLOW",
-            f"字段 {field_name} 的聚合结果溢出；group={group_key!r}。",
-        ) from exc
-    if not isfinite(total):
+    amount = float(total)
+    if not isfinite(amount):
         raise MetricsCalculationError(
             "MONEY_AGGREGATION_OVERFLOW",
             f"字段 {field_name} 的聚合结果不是有限值；group={group_key!r}。",
         )
-    return total
+    return amount
 
 
 def _aggregate_inventory(
@@ -257,9 +249,9 @@ def _aggregate_inventory(
     positions: Sequence[int],
     dimensions: tuple[str, ...],
     group_key: tuple[Any, ...],
-) -> int:
+) -> tuple[int, str | None]:
     if "date" in dimensions:
-        return _sum_count_field(columns, positions, "inventory", group_key)
+        return _sum_count_field(columns, positions, "inventory", group_key), None
 
     latest_by_entity: dict[tuple[Any, ...], tuple[Any, Any]] = {}
     for position in positions:
@@ -281,11 +273,14 @@ def _aggregate_inventory(
                 columns["inventory"][position],
             )
 
-    return _sum_counts(
+    total = _sum_counts(
         [snapshot[1] for snapshot in latest_by_entity.values()],
         "inventory",
         group_key,
     )
+    dates = [snapshot[0] for snapshot in latest_by_entity.values()]
+    oldest, newest = min(dates), max(dates)
+    return total, str(newest) if oldest == newest else f"{oldest} – {newest}"
 
 
 def _empty_metrics_dataframe(
@@ -302,7 +297,21 @@ def _empty_metrics_dataframe(
         columns[column] = pd.Series(dtype="Float64")
     for column in RATIO_METRICS:
         columns[column] = pd.Series(dtype="float64")
-    return pd.DataFrame(columns).loc[:, [*dimensions, *BASE_MEASURES, *DERIVED_METRICS]]
+    if "date" not in dimensions:
+        columns["inventory_as_of"] = pd.Series(dtype="string")
+    if "ad_sales" in dataframe:
+        columns["ad_sales"] = pd.Series(dtype="Float64")
+        columns["ad_roas"] = pd.Series(dtype="float64")
+    return pd.DataFrame(columns).loc[:, _output_columns(dataframe, dimensions)]
+
+
+def _output_columns(dataframe: pd.DataFrame, dimensions: tuple[str, ...]) -> list[str]:
+    columns = [*dimensions, *BASE_MEASURES, *DERIVED_METRICS]
+    if "date" not in dimensions:
+        columns.append("inventory_as_of")
+    if "ad_sales" in dataframe:
+        columns.extend(["ad_sales", "ad_roas"])
+    return columns
 
 
 def _build_metrics_dataframe(
@@ -310,7 +319,7 @@ def _build_metrics_dataframe(
     dimensions: tuple[str, ...],
     records: list[dict[str, Any]],
 ) -> pd.DataFrame:
-    output_columns = [*dimensions, *BASE_MEASURES, *DERIVED_METRICS]
+    output_columns = _output_columns(dataframe, dimensions)
     result = pd.DataFrame.from_records(records, columns=output_columns)
     for dimension in dimensions:
         result[dimension] = pd.Series(
@@ -336,6 +345,9 @@ def _build_metrics_dataframe(
             index=result.index,
             dtype="float64",
         )
+    if "ad_sales" in result:
+        result["ad_sales"] = result["ad_sales"].astype("Float64")
+        result["ad_roas"] = result["ad_roas"].astype("float64")
     return result.loc[:, output_columns]
 
 
@@ -356,6 +368,8 @@ def _calculate_metrics(
 
     # Read nullable arrays once, preserving integer precision and positional access.
     columns = {name: dataframe[name].array for name in METRIC_INPUT_COLUMNS}
+    if "ad_sales" in dataframe:
+        columns["ad_sales"] = dataframe["ad_sales"].array
     records: list[dict[str, Any]] = []
     for group_key, positions in _group_positions(dataframe, dimensions):
         record: dict[str, Any] = dict(zip(dimensions, group_key))
@@ -373,7 +387,7 @@ def _calculate_metrics(
                 field_name,
                 group_key,
             )
-        record["inventory"] = _aggregate_inventory(
+        record["inventory"], record["inventory_as_of"] = _aggregate_inventory(
             columns,
             positions,
             dimensions,
@@ -385,7 +399,11 @@ def _calculate_metrics(
         record["aov"] = safe_divide(record["sales"], record["orders"])
         record["cpc"] = safe_divide(record["ad_spend"], record["clicks"])
         record["cpa"] = safe_divide(record["ad_spend"], record["orders"])
+        # Legacy export key: total sales / spend (MER), independent of attribution.
         record["roas"] = safe_divide(record["sales"], record["ad_spend"])
+        if "ad_sales" in columns:
+            record["ad_sales"] = _sum_money_field(columns, positions, "ad_sales", group_key)
+            record["ad_roas"] = safe_divide(record["ad_sales"], record["ad_spend"])
         record["refund_rate"] = safe_divide(
             record["refunds"], record["orders"]
         )

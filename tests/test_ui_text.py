@@ -11,10 +11,11 @@ from src import ui_text as ui
 
 
 EXPECTED_METRICS = {
-    "ctr": "点击率（CTR）", "cvr": "转化率（CVR）",
-    "aov": "平均订单金额（AOV）", "cpc": "单次点击成本（CPC）",
-    "cpa": "单笔订单广告成本（CPA）", "roas": "广告投入产出比（ROAS）",
-    "refund_rate": "退款率（Refund Rate）", "gmv": "商品交易总额（GMV）",
+    "ctr": "点击率（CTR）", "cvr": "关联订单转化率（CVR）",
+    "aov": "每笔关联订单销售额（AOV）", "cpc": "单次点击成本（CPC）",
+    "cpa": "每笔关联订单广告成本（CPA）", "roas": "综合投产比（MER）",
+    "ad_roas": "广告投入产出比（ROAS）",
+    "refund_rate": "期间退款订单比", "gmv": "商品交易总额（GMV）",
 }
 EXPECTED_AI_CODES = set("""
 PROVIDER_CONFIGURATION_ERROR PROVIDER_AUTH_FAILED PROVIDER_ACCOUNT_ERROR
@@ -69,7 +70,7 @@ def test_core_glossary_and_metrics_are_exact() -> None:
     assert ui.TEXT["regenerate"] == "重新生成 AI 洞察"
     assert ui.TEXT["validation"] == "数据校验"
     assert ui.TEXT["diagnostics"] == "诊断信号"
-    assert ui.FIELD_LABELS["orders"] == "订单数"
+    assert ui.FIELD_LABELS["orders"] == "SKU 关联订单数"
     assert ui.FIELD_LABELS["refunds"] == "退款订单数"
     assert ui.LEVEL_LABELS == {"Fatal": "致命错误", "Error": "错误", "Warning": "警告"}
     assert ui.CONFIDENCE_LABELS == {"low": "低", "medium": "中", "high": "高"}
@@ -94,10 +95,13 @@ def test_validation_and_diagnostic_maps_are_complete() -> None:
         DUPLICATE_COLUMN NORMALIZED_COLUMN
         INVALID_NUMERIC_VALUE NEGATIVE_VALUE INTEGER_OUT_OF_RANGE CLICKS_GT_IMPRESSIONS
         EXACT_DUPLICATE BUSINESS_KEY_CONFLICT ORDERS_GT_CLICKS REFUNDS_GT_ORDERS
+        MIXED_CURRENCY UNSUPPORTED_CURRENCY MISSING_CURRENCY INCOMPLETE_AD_SALES
+        NORMALIZED_COUNTRY NORMALIZED_DUPLICATE STALE_INVENTORY INCONSISTENT_PRODUCT_NAME
+        SALES_WITHOUT_ORDERS SALES_WITHOUT_UNITS ORDERS_WITHOUT_UNITS SPEND_WITHOUT_TRAFFIC
     """.split())
     codes = set("""
         HIGH_IMPRESSIONS_LOW_CTR LOW_CVR CLICKS_WITHOUT_ORDERS SPEND_WITHOUT_ORDERS
-        LOW_ROAS HIGH_REFUND_RATE OUT_OF_STOCK
+        LOW_ROAS LOW_AD_ROAS HIGH_REFUND_RATE OUT_OF_STOCK
     """.split())
     assert set(ui.DIAGNOSTIC_LABELS) == set(ui.DIAGNOSTIC_MESSAGES) == codes
     assert ui.DIAGNOSTIC_LABELS["LOW_CVR"] == "转化率偏低"
